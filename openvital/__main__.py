@@ -1,4 +1,5 @@
 import sys
+import re
 import json
 import importlib
 import os
@@ -21,6 +22,7 @@ from openvital.fhir_adapter import (
 
 filter_folder = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'filters')
 server_port = 3000
+server_host = '0.0.0.0'
 
 for arg in sys.argv[1:]:
     if os.path.isdir(arg):
@@ -28,6 +30,10 @@ for arg in sys.argv[1:]:
     elif arg.isdecimal():
         if 0 < int(arg) < 65535:
             server_port = int(arg)
+    elif arg == 'localhost' or re.fullmatch(r'\d+\.\d+\.\d+\.\d+', arg):
+        # the address to listen on: 127.0.0.1 keeps the server to this machine
+        # (no firewall question on Windows). The default serves every interface.
+        server_host = arg
 
 print('filter folder : ' + str(filter_folder))
 print('server port : ' + str(server_port))
@@ -312,8 +318,8 @@ class FilterHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = HTTPServer(('0.0.0.0', server_port), FilterHandler)
-    print(f'serving on http://0.0.0.0:{server_port}')
+    server = HTTPServer((server_host, server_port), FilterHandler)
+    print(f'serving on http://{server_host}:{server_port}')
     try:
         server.serve_forever()
     except KeyboardInterrupt:

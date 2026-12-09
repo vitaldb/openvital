@@ -88,7 +88,7 @@ def run(inp, opt, cfg):
     # remove beats with correlation < 0.9
     pulse_vals = []
     for i in range(0, len(minlist)-1):
-        if not beats_128[i]:
+        if beats_128[i] is None:
             continue
         if np.corrcoef(avgbeat, beats_128[i])[0, 1] < 0.9:
             continue
