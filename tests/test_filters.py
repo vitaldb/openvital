@@ -182,7 +182,9 @@ def test_ptt_outputs_and_order():
     r = run('pleth_ptt', {'ECG': ecg, 'PLETH': pleth})
     ptt_min, ptt_dmax, ptt_max, r_peak = r
     assert len(ptt_min) > 20 and len(ptt_min) == len(ptt_dmax) == len(ptt_max)
-    assert all(rec['val'] == 1 for rec in r_peak) and len(r_peak) > 30  # the 4th output is R_PEAK
+    assert all(rec['val'] == 1 for rec in r_peak) and len(r_peak) >= 29  # the 4th output is R_PEAK
+    # R peaks of the overlap (the first 5 s) were given by the window before
+    assert min(rec['dt'] for rec in r_peak) >= 5
     for a, b, c in zip(ptt_min, ptt_dmax, ptt_max):
         assert 0 < a['val'] < b['val'] < c['val'] < 800  # foot, steepest slope, peak of one pulse
     assert abs(np.median([x['val'] for x in ptt_max]) - 450) < 30

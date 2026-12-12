@@ -23,6 +23,8 @@ def run(inp, opt, cfg):
     
     if 'srate' not in inp[trk_names[0]] or 'srate' not in inp[trk_names[1]]:
         return
+    if len(inp[trk_names[0]]['vals']) == 0 or len(inp[trk_names[1]]['vals']) == 0:
+        return  # a window without one of the waves (it raised in band_pass)
 
     ecg_data = arr.interp_undefined(inp[trk_names[0]]['vals'])
     ecg_srate = inp[trk_names[0]]['srate']
@@ -84,4 +86,4 @@ def run(inp, opt, cfg):
         pttmin_list,
         pttdmax_list,
         pttmax_list,
-        [{'dt': idx / ecg_srate, 'val': 1} for idx in ecg_rlist]]
+        [{'dt': idx / ecg_srate, 'val': 1} for idx in ecg_rlist if idx / ecg_srate >= cfg['overlap']]]  # the overlap's were given before

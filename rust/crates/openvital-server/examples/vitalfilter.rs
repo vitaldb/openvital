@@ -1,6 +1,8 @@
 //! Runs filters over a .vital file as a packet stream and prints what they add:
 //!   cargo run --release --example vitalfilter -- FILE.vital abp_ppv sv_dlapco ...
-//! The file's packets are pushed in pieces of 64 kB, as frames would arrive.
+//! The file's packets are pushed in pieces of 64 kB, as frames would arrive: track infos
+//! first, then the records in time order. (A file need not keep that order: a re-saved one
+//! can hold each track's records together, which no monitor sends.)
 use flate2::read::GzDecoder;
 use openvital_core::stream::{BedStream, Config};
 use openvital_core::vital;
@@ -16,23 +18,36 @@ fn main() {
     let hlen = u16::from_le_bytes([raw[8], raw[9]]) as usize;
     let body = &raw[10 + hlen..];
     let mut bed = BedStream::new(&mods, Config::default()).expect("filters");
-    // whole packets per push
-    let (mut pos, mut start, mut n_in) = (0usize, 0usize, 0usize);
-    let mut out = Vec::new();
-    let t = std::time::Instant::now();
+    // the packets: others in file order, then records by time (stable)
+    let (mut pos, mut n_in) = (0usize, 0usize);
+    let (mut other, mut recs): (Vec<&[u8]>, Vec<(f64, &[u8])>) = (Vec::new(), Vec::new());
     while pos + 5 <= body.len() {
         let n = u32::from_le_bytes(body[pos + 1..pos + 5].try_into().unwrap()) as usize;
         if pos + 5 + n > body.len() {
             break;
         }
+        let pkt = &body[pos..pos + 5 + n];
+        match (pkt[0] == vital::PKT_REC).then(|| vital::parse_rec(&pkt[5..])).flatten() {
+            Some(r) => recs.push((r.dt, pkt)),
+            None => other.push(pkt),
+        }
         pos += 5 + n;
         n_in += 1;
+    }
+    recs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let stream: Vec<u8> = other.into_iter().chain(recs.into_iter().map(|r| r.1)).flatten().copied().collect();
+    // whole packets per push, about 64 kB each
+    let mut out = Vec::new();
+    let t = std::time::Instant::now();
+    let (mut pos, mut start) = (0usize, 0usize);
+    while pos + 5 <= stream.len() {
+        pos += 5 + u32::from_le_bytes(stream[pos + 1..pos + 5].try_into().unwrap()) as usize;
         if pos - start >= 65536 {
-            out.extend(bed.push(&body[start..pos]).expect("push"));
+            out.extend(bed.push(&stream[start..pos]).expect("push"));
             start = pos;
         }
     }
-    out.extend(bed.push(&body[start..pos]).expect("push"));
+    out.extend(bed.push(&stream[start..pos]).expect("push"));
     let secs = t.elapsed().as_secs_f64();
     let mut names = BTreeMap::new();
     let mut stats: BTreeMap<u16, (usize, f64, f64, f64, f64)> = BTreeMap::new();

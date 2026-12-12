@@ -5,6 +5,10 @@ use crate::out::*;
 use crate::qrs::detect_qrs;
 
 pub fn run(ecg: &[f64], ecg_srate: f64, pleth: &[f64], pleth_srate: f64, interval: f64, overlap: f64) -> Res<Out> {
+    // a window without one of the waves (a host sends an empty track, srate 1): nothing
+    if ecg.is_empty() || pleth.is_empty() {
+        return Ok(Out::Null);
+    }
     let ecg_data = interp_undefined(ecg);
     let pleth_data = band_pass(&interp_undefined(pleth), pleth_srate, 0.5, 15.0)?;
 
@@ -44,7 +48,7 @@ pub fn run(ecg: &[f64], ecg_srate: f64, pleth: &[f64], pleth_srate: f64, interva
         tdmax.push((N::F(dmax_dt), N::F((dmax_dt - rpeak_dt) * 1000.0)));
         tmin.push((N::F(min_dt), N::F((min_dt - rpeak_dt) * 1000.0)));
     }
-    // in the order of cfg['outputs']
-    let rpeaks: Trk = rlist.iter().map(|&i| (N::F(i as f64 / ecg_srate), N::I(1))).collect();
+    // in the order of cfg['outputs']; the R peaks of the overlap were given by the window before
+    let rpeaks: Trk = rlist.iter().map(|&i| i as f64 / ecg_srate).filter(|dt| *dt >= overlap).map(|dt| (N::F(dt), N::I(1))).collect();
     Ok(Out::Tracks(vec![tmin, tdmax, tmax, rpeaks]))
 }
