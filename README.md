@@ -69,7 +69,7 @@ The built-in filters below run in the Rust core (`openvital._core`); their modul
 | `ecg_classifier` | ECG rhythm and beat classification |
 | `ecg_hrv` | Heart Rate Variability analysis |
 | `ecg_mtwa` | Microvolt T-Wave Alternans detection |
-| `ecg_qrs_detector` | R-peak detection (delegates to `openecg.detect_qrs`) |
+| `ecg_qrs_detector` | R peaks, QRS width and rule-based AFib from openecg's streaming detector; called every second, a beat is given once, 2–4 s after it happened |
 | `eeg_fft` | EEG frequency analysis (band powers, SEF, MF) |
 | `nirs_cox` | Cerebral oximetry autoregulation index (COx) |
 | `pkpd_3comp` | Pharmacokinetic 3-compartment model |

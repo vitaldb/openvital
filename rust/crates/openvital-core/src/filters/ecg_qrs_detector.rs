@@ -1,37 +1,82 @@
-//! R peaks, QRS widths and a rolling 10-s AFib decision (port of `ecg_qrs_detector.py`).
+//! R peaks, QRS widths and the rule-based AFib decision, from openecg's streaming detector
+//! (`openecg_core::QrsStream`).
+//!
+//! The filter is called every second with the last 4 s (interval 4 s, overlap 3 s) and keeps
+//! the detector between calls: the second that is new goes into it, and it gives the beats
+//! that became final, which are 1.5 to 2.5 s old and so lie in the window. A beat comes out
+//! once, 2 to 4 s after it happened. Whether a call continues the one before is seen from
+//! the overlap: its samples are those the call before ended with. If not (the first call, a
+//! break, another sample rate) the detector starts again on the whole window.
 
-use crate::dsp::*;
+use crate::dsp::Res;
 use crate::out::*;
-use crate::qrs::{detect_qrs_opt, is_afib, measure_qrs_widths};
+use openecg_core::{afib_from_beats, QrsStream, StreamParams};
+use std::collections::VecDeque;
 
-pub fn run(vals: &[f64], srate: f64, overlap: f64) -> Res<Out> {
-    let data = interp_undefined(vals);
-    // no QRS region in the window: no beats (see qrs::detect_qrs_opt)
-    let rlist = detect_qrs_opt(&data, srate)?.unwrap_or_default();
-    let widths = measure_qrs_widths(&data, srate, &rlist);
-    // The first `overlap` seconds are the end of the window before, which gave their beats:
-    // given again here they were in the track twice (8 % too many beats at 40 s / 3 s).
-    // As ecg_hrv, ecg_mtwa and ecg_classifier do.
-    let keep = |i: &usize| !(*i as f64 / srate < overlap);
-    let rpeak: Trk = rlist.iter().filter(|i| keep(i)).map(|&i| (N::F(i as f64 / srate), N::I(1))).collect();
-    let qrsw: Trk = rlist.iter().zip(&widths).filter(|(i, _)| keep(i)).map(|(&i, &w)| (N::F(i as f64 / srate), N::F(w))).collect();
+/// The AFib rules look at the beats of the last 10 s, every 5 s.
+const AFIB_WIN: f64 = 10.0;
+const AFIB_HOP: f64 = 5.0;
 
-    let (win_n, hop_n) = (pyround(10.0 * srate) as i64, pyround(5.0 * srate) as i64);
-    if hop_n <= 0 {
-        return Err("range() arg 3 must not be zero".into());
+#[derive(Default)]
+pub struct State {
+    qs: Option<QrsStream>,
+    fs: f64,
+    /// the last `overlap` seconds of the window before
+    tail: Vec<f64>,
+    /// (R peak, width) not older than an AFib window, by the detector's sample count
+    beats: VecDeque<(u64, f64)>,
+    /// the sample where the next AFib window ends
+    afib_end: u64,
+}
+
+pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
+    let n = vals.len();
+    let (mut rpeak, mut qrsw, mut afib): (Trk, Trk, Trk) = (vec![], vec![], vec![]);
+    if n == 0 {
+        *st = State::default(); // no wave: what comes next is a new start
+        return Ok(Out::Tracks(vec![rpeak, qrsw, afib]));
     }
-    let n = data.len() as i64;
-    let mut afib: Trk = vec![];
-    let mut start = 0;
-    while start < (n - win_n + 1).max(1) {
-        let end = start + win_n;
-        if end > n {
-            break;
-        }
-        if let Ok(v) = is_afib(&data[start as usize..end as usize], srate) {
-            afib.push((N::F((start as f64 + win_n as f64 / 2.0) / srate), N::I(v as i64)));
-        }
-        start += hop_n;
+    let p = StreamParams::default();
+    let ov = ((overlap * srate).round().max(0.0) as usize).min(n);
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan()));
+    let first = st.qs.is_none();
+    let goes_on = !first && st.fs == srate && ov > 0 && ov < n && same(&st.tail, &vals[..ov]);
+    if !goes_on {
+        *st = State { qs: Some(QrsStream::new(srate, p)?), fs: srate, afib_end: (AFIB_WIN * srate).round() as u64, ..Default::default() };
     }
+    let Some(qs) = st.qs.as_mut() else { return Err("no detector".into()) };
+    let beats = qs.push(if goes_on { &vals[ov..] } else { vals });
+    let seen = qs.samples_seen();
+    // the detector's count of the window's first sample
+    let base = seen as i64 - n as i64;
+    // A new start that is not the first call: the calls before gave the beats up to
+    // `lookahead` before their end, which is `overlap - lookahead` here.
+    let from = if goes_on || first { 0 } else { ov as i64 - (p.lookahead_s * srate).round() as i64 };
+    for b in beats {
+        st.beats.push_back((b.index, b.width_ms));
+        let i = b.index as i64 - base;
+        if i < from.max(0) || i >= n as i64 {
+            continue;
+        }
+        let dt = i as f64 / srate;
+        rpeak.push((N::F(dt), N::I(1)));
+        qrsw.push((N::F(dt), N::F(b.width_ms)));
+    }
+    // An AFib window is judged when its beats are final (lookahead and step of the detector,
+    // 3 s to be sure) and is given at its end, which lies in this window.
+    let (win, hop, wait) = ((AFIB_WIN * srate).round() as u64, ((AFIB_HOP * srate).round() as u64).max(1), (3.0 * srate).round() as u64);
+    while seen >= st.afib_end + wait {
+        let lo = st.afib_end.saturating_sub(win);
+        while st.beats.front().is_some_and(|b| b.0 < lo) {
+            st.beats.pop_front();
+        }
+        let (idx, wid): (Vec<u64>, Vec<f64>) = st.beats.iter().filter(|b| b.0 < st.afib_end).copied().unzip();
+        let i = st.afib_end as i64 - base;
+        if let (Ok(a), true) = (afib_from_beats(&idx, &wid, srate), i >= 0 && i <= n as i64) {
+            afib.push((N::F(i as f64 / srate), N::I(a.is_afib as i64)));
+        }
+        st.afib_end += hop;
+    }
+    st.tail = vals[n - ov..].to_vec();
     Ok(Out::Tracks(vec![rpeak, qrsw, afib]))
 }

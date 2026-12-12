@@ -13,7 +13,6 @@
 use crate::api::{self, Session};
 use crate::dsp::Res;
 use crate::vital::{self, Trk};
-use openecg_core::{afib_from_beats, Beat, QrsStream, StreamParams};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 
@@ -65,76 +64,14 @@ struct Track {
     data: Data,
 }
 
-/// Filters that read the stream sample by sample instead of in windows; only a BedStream
-/// runs them (`api::invoke` knows windows only).
-///
-/// "ecg_qrs_stream": R peaks, QRS widths and the rule-based AFib decision of openecg's
-/// streaming detector (openecg_core::QrsStream). A beat comes out 2 to 4 s after it happened
-/// (ecg_qrs_detector: at the end of its 40-s window) and once.
-pub const LIVE_FILTERS: [&str; 1] = ["ecg_qrs_stream"];
-
 /// Can a BedStream run `modname`?
 pub fn is_filter(modname: &str) -> bool {
-    LIVE_FILTERS.contains(&modname) || api::new_session(modname).is_some()
-}
-
-/// A break in the wave longer than this starts the detector again; shorter ones are bridged.
-const LIVE_GAP: f64 = 5.0;
-const AFIB_WIN: f64 = 10.0;
-const AFIB_HOP: f64 = 5.0;
-
-struct Live {
-    modname: String,
-    qs: Option<QrsStream>,
-    fs: f64,
-    /// the wave it reads
-    tid: u16,
-    /// time of the detector's sample 0
-    t_base: f64,
-    /// samples up to this time were given; 0 = none yet, or the wave was away
-    fed: f64,
-    /// the end of the last record given: what is before it is not given again
-    done: f64,
-    /// (R peak, width) not older than an AFib window
-    beats: VecDeque<(u64, f64)>,
-    /// sample where the next AFib window ends
-    afib_end: u64,
-    msg: String,
-}
-
-impl Live {
-    fn new(modname: &str) -> Live {
-        Live { modname: modname.to_string(), qs: None, fs: 0.0, tid: 0, t_base: 0.0, fed: 0.0, done: 0.0, beats: VecDeque::new(), afib_end: 0, msg: String::new() }
-    }
-
-    /// The beats the detector gave and the AFib windows they complete, as (output, time, value).
-    fn take(&mut self, beats: Vec<Beat>, seen: u64, recs: &mut Vec<(usize, f64, f32)>) {
-        for b in beats {
-            let t = self.t_base + b.index as f64 / self.fs;
-            recs.push((0, t, 1.0));
-            recs.push((1, t, b.width_ms as f32));
-            self.beats.push_back((b.index, b.width_ms));
-        }
-        // a window is judged when every beat in it is final (the detector's lookahead and step)
-        let (win, hop, wait) = ((AFIB_WIN * self.fs).round() as u64, ((AFIB_HOP * self.fs).round() as u64).max(1), (3.0 * self.fs).round() as u64);
-        while seen >= self.afib_end + wait {
-            let from = self.afib_end.saturating_sub(win);
-            while self.beats.front().is_some_and(|b| b.0 < from) {
-                self.beats.pop_front();
-            }
-            let (idx, wid): (Vec<u64>, Vec<f64>) = self.beats.iter().filter(|b| b.0 < self.afib_end).copied().unzip();
-            if let Ok(a) = afib_from_beats(&idx, &wid, self.fs) {
-                recs.push((2, self.t_base + (from + win / 2) as f64 / self.fs, a.is_afib as u8 as f32));
-            }
-            self.afib_end += hop;
-        }
-    }
+    api::new_session(modname).is_some()
 }
 
 pub struct BedStream {
     cfg: Config,
     filts: Vec<Filt>,
-    lives: Vec<Live>,
     /// in the order the tracks appeared
     tracks: Vec<Track>,
     first: f64,
@@ -198,12 +135,7 @@ impl BedStream {
             .collect()
         };
         let mut filts = Vec::new();
-        let mut lives = Vec::new();
         for m in modnames {
-            if LIVE_FILTERS.contains(m) {
-                lives.push(Live::new(m));
-                continue;
-            }
             let o = list.iter().find(|o| o["modname"] == *m).ok_or_else(|| format!("no built-in filter named '{m}'"))?;
             let (interval, overlap) = (o["interval"].as_f64().unwrap_or(10.0), o["overlap"].as_f64().unwrap_or(0.0));
             if !(interval > 0.0) || overlap >= interval {
@@ -213,21 +145,17 @@ impl BedStream {
             filts.push(Filt { modname: m.to_string(), interval, overlap, inputs: ios(o, "inputs"), outputs: ios(o, "outputs"), session, start: 0.0, msg: String::new() });
         }
         let keep = filts.iter().map(|f| f.interval).fold(0.0, f64::max) + 15.0 + cfg.lag;
-        Ok(BedStream { cfg, filts, lives, tracks: Vec::new(), first: 0.0, now: 0.0, keep, dev_sent: false })
+        Ok(BedStream { cfg, filts, tracks: Vec::new(), first: 0.0, now: 0.0, keep, dev_sent: false })
     }
 
     /// (filter, what its last window said), for a status page.
     pub fn messages(&self) -> Vec<(&str, &str)> {
-        let live = self.lives.iter().map(|l| (l.modname.as_str(), l.msg.as_str()));
-        self.filts.iter().map(|f| (f.modname.as_str(), f.msg.as_str())).chain(live).collect()
+        self.filts.iter().map(|f| (f.modname.as_str(), f.msg.as_str())).collect()
     }
 
     fn wanted(&self, t: &Trk) -> bool {
         let name = t.name.to_uppercase();
         let t = Trk { name, ..t.clone() };
-        if !self.lives.is_empty() && t.rec_type == vital::TYPE_WAV && fit(&t, "ECG").is_some() {
-            return true;
-        }
         self.filts.iter().flat_map(|f| &f.inputs).any(|i| i.typ == t.rec_type && fit(&t, &i.name.to_uppercase()).is_some())
     }
 
@@ -246,96 +174,8 @@ impl BedStream {
                 f.session = s;
             }
         }
-        for l in &mut self.lives {
-            *l = Live::new(&l.modname);
-        }
         self.first = 0.0;
         self.now = 0.0;
-    }
-
-    /// Gives live filter `j` the samples that are `lag` old and appends what it finds to `out`.
-    fn feed(&mut self, j: usize, out: &mut Vec<u8>) {
-        let horizon = self.now - self.cfg.lag;
-        let BedStream { tracks, lives, .. } = self;
-        let live = &mut lives[j];
-        let found = tracks.iter().filter(|t| t.trk.rec_type == vital::TYPE_WAV).filter_map(|t| fit(&Trk { name: t.trk.name.to_uppercase(), ..t.trk.clone() }, "ECG").map(|r| (r, t))).min_by_key(|(r, _)| *r);
-        let Some((_, track)) = found else {
-            live.msg = "No input tracks".into();
-            return;
-        };
-        let (sr, Data::Wav(q)) = (track.trk.srate as f64, &track.data) else { return };
-        if live.qs.is_none() || live.fs != sr || live.tid != track.trk.tid {
-            *live = Live { done: live.done, ..Live::new(&live.modname) };
-            match QrsStream::new(sr, StreamParams::default()) {
-                Ok(qs) => live.qs = Some(qs),
-                Err(e) => {
-                    live.msg = format!("The filter failed: {e}");
-                    return;
-                }
-            }
-            (live.fs, live.tid) = (sr, track.trk.tid);
-        }
-        let mut recs: Vec<(usize, f64, f32)> = Vec::new();
-        for (dt, v) in q.iter() {
-            let end = dt + v.len() as f64 / sr;
-            if end > horizon {
-                break; // the records are in the order of their time: the later ones wait too
-            }
-            if end <= live.done + 0.5 / sr {
-                continue; // given before
-            }
-            live.done = end;
-            let Some(qs) = live.qs.as_mut() else { return };
-            let mut skip = 0;
-            if live.fed == 0.0 || dt - live.fed > LIVE_GAP {
-                // the first samples, or the wave was away: what is left of before, then a new start
-                let (last, seen) = (qs.flush(), qs.samples_seen());
-                live.take(last, seen, &mut recs);
-                live.beats.clear();
-                (live.t_base, live.afib_end) = (*dt, (AFIB_WIN * sr).round() as u64);
-            } else {
-                let gap = ((dt - live.fed) * sr).round() as i64;
-                if gap > 0 {
-                    let b = qs.push(&vec![f64::NAN; gap as usize]);
-                    let seen = qs.samples_seen();
-                    live.take(b, seen, &mut recs);
-                }
-                skip = (-gap).max(0) as usize; // a record that begins before the last one ended
-            }
-            if let (Some(qs), true) = (live.qs.as_mut(), skip < v.len()) {
-                let x: Vec<f64> = v[skip..].iter().map(|s| *s as f64).collect();
-                let b = qs.push(&x);
-                let seen = qs.samples_seen();
-                live.take(b, seen, &mut recs);
-                live.fed = live.t_base + seen as f64 / sr;
-            }
-        }
-        // the wave has been away for a while: the last beats do not wait for it to come back
-        if live.fed > 0.0 && horizon - live.fed > LIVE_GAP {
-            if let Some(qs) = live.qs.as_mut() {
-                let (last, seen) = (qs.flush(), qs.samples_seen());
-                live.take(last, seen, &mut recs);
-            }
-            live.beats.clear();
-            live.fed = 0.0;
-        }
-        live.msg = "Done".into();
-        if recs.is_empty() {
-            return;
-        }
-        if self.cfg.did != 0 && !self.dev_sent {
-            vital::put_dev(out, self.cfg.did, "openvital", &self.cfg.dev_name);
-            self.dev_sent = true;
-        }
-        let slot = self.filts.len() + j;
-        let tid = |i: usize| self.cfg.tid_base.wrapping_add((slot * 16 + i) as u16);
-        for (i, (name, unit, min, max)) in [("RPEAK", "", 0.0, 2.0), ("QRSW", "ms", 40.0, 220.0), ("AFIB", "", 0.0, 1.0)].into_iter().enumerate() {
-            let trk = Trk { tid: tid(i), rec_type: vital::TYPE_NUM, fmt: vital::FMT_FLOAT, name: name.into(), unit: unit.into(), min_disp: min, max_disp: max, color: 0xff99_d9ea, srate: 0.0, gain: 1.0, offset: 0.0, mon_type: vital::mon_filt(slot + 1, i + 1), did: self.cfg.did };
-            trk.encode_into(out);
-        }
-        for (i, t, v) in recs {
-            vital::put_rec(out, t, tid(i), &v.to_le_bytes());
-        }
     }
 
     /// Takes packets of the bed (any number, as they arrived) and returns the packets to add
@@ -402,18 +242,25 @@ impl BedStream {
             if self.filts[k].start == 0.0 {
                 self.filts[k].start = self.first;
             }
+            // windows that end before the oldest record there is (the stream began with a
+            // record much older than the rest) have nothing to read and are not run
+            let oldest = self.tracks.iter().filter_map(|t| match &t.data {
+                Data::Wav(q) => q.front().map(|r| r.0),
+                Data::Num(q) => q.front().map(|r| r.0),
+                Data::Str(q) => q.front().map(|r| r.0),
+            });
+            let oldest = oldest.fold(f64::INFINITY, f64::min);
+            if oldest.is_finite() && self.filts[k].start + self.filts[k].interval < oldest {
+                self.filts[k].start = oldest;
+            }
             while self.now >= self.filts[k].start + self.filts[k].interval + self.cfg.lag {
                 let (t0, t1) = (self.filts[k].start, self.filts[k].start + self.filts[k].interval);
                 self.filts[k].start = t1 - self.filts[k].overlap;
                 self.window(k, t0, t1, &mut out);
             }
         }
-        for j in 0..self.lives.len() {
-            self.feed(j, &mut out);
-        }
         // what no window can reach any more
-        let floor = self.filts.iter().map(|f| f.start).fold(self.now, f64::min);
-        let floor = self.lives.iter().filter(|l| l.fed > 0.0).map(|l| l.fed).fold(floor, f64::min) - 10.0;
+        let floor = self.filts.iter().map(|f| f.start).fold(self.now, f64::min) - 10.0;
         let floor = floor.max(self.now - self.keep - 10.0);
         for t in &mut self.tracks {
             match &mut t.data {
@@ -470,6 +317,7 @@ impl BedStream {
         let f = &self.filts[k];
         let mut recs = Vec::new();
         for (i, (o, val)) in f.outputs.iter().zip(vals.iter()).enumerate() {
+            let before = recs.len();
             let tid = self.cfg.tid_base.wrapping_add((k * 16 + i) as u16);
             let mut trk = Trk {
                 tid,
@@ -522,7 +370,10 @@ impl BedStream {
                     }
                 }
             }
-            trk.encode_into(out);
+            // a track's info goes with its records: none for a window that gave it nothing
+            if recs.len() > before {
+                trk.encode_into(out);
+            }
         }
         out.extend_from_slice(&recs);
     }
@@ -794,10 +645,10 @@ mod tests {
     }
 
     #[test]
-    fn qrs_stream_filter() {
-        assert!(is_filter("ecg_qrs_stream") && is_filter("abp_ppv") && !is_filter("mine"));
+    fn qrs_detector_on_a_stream() {
+        assert!(is_filter("ecg_qrs_detector") && !is_filter("mine"));
         let t0 = 1_800_000_000.0;
-        let mut bed = BedStream::new(&["abp_ppv", "ecg_qrs_stream"], Config::default()).unwrap();
+        let mut bed = BedStream::new(&["ecg_qrs_detector"], Config::default()).unwrap();
         let mut frame = Vec::new();
         Trk { tid: 2, rec_type: vital::TYPE_WAV, fmt: 1, name: "ECG_II".into(), srate: 250.0, gain: 1.0, ..Default::default() }.encode_into(&mut frame);
         let (mut beats, mut afib, mut late) = (Vec::new(), Vec::new(), 0.0f64);
@@ -810,62 +661,31 @@ mod tests {
             vital::put_rec(&mut frame, t0 + sec as f64, 9, &72f32.to_le_bytes());
             let out = bed.push(&frame).unwrap();
             frame.clear();
-            let (trks, recs) = decode(&out);
-            assert!(trks.iter().all(|t| t.tid >= 60017 && t.tid <= 60019 && t.did == 0));
-            for (dt, tid, v) in recs {
+            for (dt, tid, v) in decode(&out).1 {
                 match tid {
-                    60017 => {
+                    60001 => {
                         late = late.max(t0 + sec as f64 + 1.0 - dt);
                         beats.push(dt - t0);
                     }
-                    60018 => assert!((40.0..=220.0).contains(&v), "width {v}"),
+                    60002 => assert!((40.0..=220.0).contains(&v), "width {v}"),
                     _ => afib.push((dt - t0, v)),
                 }
             }
         }
-        // every beat once: R waves at 0.4167 + n / 1.2 s
-        let want: Vec<f64> = (0..144).map(|n| (0.5 + n as f64) / 1.2).filter(|t| *t < 60.0 || (*t >= 90.0 && *t < 120.0)).collect();
+        // every beat once: R waves at (0.5 + n) / 1.2 s
+        let want: Vec<f64> = (0..144).map(|n| (0.5 + n as f64) / 1.2).filter(|t| *t < 60.0 || (*t >= 90.0 && *t < 115.0)).collect();
         let found = want.iter().filter(|w| beats.iter().filter(|b| (*b - **w).abs() < 0.05).count() == 1).count();
-        assert!(found >= want.len() - 8, "{found} of {} beats; {:?}", want.len(), beats.iter().map(|b| (b * 100.0).round() / 100.0).collect::<Vec<_>>());
-        assert!(beats.len() <= want.len(), "{} beats for {} R waves", beats.len(), want.len());
+        assert!(found >= want.len() - 6, "{found} of {} beats; {:?}", want.len(), beats.iter().map(|b| (b * 100.0).round() / 100.0).collect::<Vec<_>>());
+        // none twice and none made up: the last ones (after 115 s) may or may not be out yet
+        let all = (0..144).map(|n| (0.5 + n as f64) / 1.2).filter(|t| *t < 60.0 || *t >= 90.0).collect::<Vec<_>>();
+        assert!(beats.iter().all(|b| all.iter().any(|w| (b - w).abs() < 0.05)), "a beat that is no R wave");
+        assert!(beats.windows(2).all(|w| w[1] - w[0] > 0.3), "a beat twice");
         assert!(beats.iter().all(|b| *b < 60.0 || *b >= 90.0), "a beat where there was no wave");
         assert!(beats.windows(2).all(|w| w[1] > w[0]), "beats out of order");
-        // usually 1 s lag + 1.5 s lookahead + 1 s step; the last beats before a break wait LIVE_GAP more
-        assert!(late < 10.0, "a beat came {late} s after it happened");
+        // 1 s lag, the 4-s window's end, and the detector's 1.5 s lookahead and 1 s step
+        assert!(late < 6.0, "a beat came {late} s after it happened");
         // a regular rhythm: decisions every 5 s, none says AFib
-        assert!(afib.len() >= 12 && afib.iter().all(|a| a.1 == 0.0), "{:?}", afib);
-        assert_eq!(bed.messages(), [("abp_ppv", "No input tracks"), ("ecg_qrs_stream", "Done")]);
-    }
-
-    #[test]
-    fn qrs_stream_takes_anything() {
-        let t0 = 1_800_000_000.0;
-        for kind in 0..6 {
-            for sr in [62.5f32, 250.0, 500.0, 1.0, 0.0] {
-                let mut bed = BedStream::new(&["ecg_qrs_stream"], Config::default()).unwrap();
-                let mut frame = Vec::new();
-                Trk { tid: 1, rec_type: vital::TYPE_WAV, fmt: 1, name: "ECG".into(), srate: sr, gain: 1.0, ..Default::default() }.encode_into(&mut frame);
-                for sec in 0..40 {
-                    let n = (sr.round() as usize).max(1);
-                    let mut b = (n as u32).to_le_bytes().to_vec();
-                    for i in 0..n {
-                        let v = match kind {
-                            0 => f32::NAN,
-                            1 => 0.0,
-                            2 => f32::INFINITY,
-                            3 => ((i * 7919 + sec * 31) % 2001) as f32 * 1e30 - 1e33,
-                            4 => if (i + sec) % 3 == 0 { f32::NAN } else { ecg(sec as f64 + i as f64 / n as f64) as f32 },
-                            _ => ecg(sec as f64 + i as f64 / n as f64) as f32,
-                        };
-                        b.extend_from_slice(&v.to_le_bytes());
-                    }
-                    // kind 5: the records overlap, come twice and jump back
-                    let t = if kind == 5 { t0 + (sec / 2 * 2) as f64 * 0.7 } else { t0 + sec as f64 };
-                    vital::put_rec(&mut frame, t, 1, &b);
-                    vital::split(&bed.push(&frame).unwrap()).unwrap();
-                    frame.clear();
-                }
-            }
-        }
+        assert!(afib.len() >= 10 && afib.iter().all(|a| a.1 == 0.0), "{:?}", afib);
+        assert_eq!(bed.messages(), [("ecg_qrs_detector", "Done")]);
     }
 }

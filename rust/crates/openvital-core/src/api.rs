@@ -19,6 +19,7 @@ pub enum Session {
     PlethDpop(pleth_dpop::State),
     PlethSpi(pleth_spi::State),
     Pkpd(pkpd_3comp::State),
+    EcgQrs(ecg_qrs_detector::State),
 }
 
 /// A fresh session for the filter, or None when the filter is not ported.
@@ -29,7 +30,8 @@ pub fn new_session(modname: &str) -> Option<Session> {
         "pleth_dpop" => Session::PlethDpop(Default::default()),
         "pleth_spi" => Session::PlethSpi(Default::default()),
         "pkpd_3comp" => Session::Pkpd(Default::default()),
-        "pleth_ptt" | "ecg_hrv" | "ecg_qrs_detector" | "eeg_fft" | "resp_compliance" | "nirs_cox" | "abp_hpi"
+        "ecg_qrs_detector" => Session::EcgQrs(Default::default()),
+        "pleth_ptt" | "ecg_hrv" | "eeg_fft" | "resp_compliance" | "nirs_cox" | "abp_hpi"
         | "sv_dlapco" | "ecg_classifier" | "ecg_beat_noise_detector" | "ecg_annotator" | "ecg_mtwa" => Session::Stateless,
         _ => return None,
     })
@@ -146,9 +148,9 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
             let (vals, srate) = first_wave!();
             ecg_hrv::run(&vals, srate, &interval, num(overlap_v, "overlap")?)?
         }
-        ("ecg_qrs_detector", _) => {
+        ("ecg_qrs_detector", Session::EcgQrs(st)) => {
             let (vals, srate) = first_wave!();
-            ecg_qrs_detector::run(&vals, srate, num(overlap_v, "overlap")?)?
+            ecg_qrs_detector::run(&vals, srate, num(overlap_v, "overlap")?, st)?
         }
         ("eeg_fft", _) => {
             let (vals, srate) = first_wave!();

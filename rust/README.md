@@ -193,9 +193,9 @@ waves are downsampled to 100 Hz by taking every n-th sample; `abp_hpi` is not pr
 windows are cut and the input tracks found as Vital Recorder does, and each bed keeps its
 filters' state. vrnserver runs a bed's `[FILT/...]` filters this way.
 
-Besides the 17 window filters a BedStream runs filters that read the stream sample by
-sample (`stream::LIVE_FILTERS`), which `api::invoke` cannot:
-
-- `ecg_qrs_stream`: R peaks, QRS widths and the AFib decision of openecg's streaming
-  detector (`openecg_core::QrsStream`). A beat comes out 2 to 4 s after it happened, once;
-  `ecg_qrs_detector` gives it at the end of its 40-s window.
+`ecg_qrs_detector` is the one filter built for a stream: it is called every second with the
+last 4 s (interval 4 s, overlap 3 s) and keeps openecg's streaming detector
+(`openecg_core::QrsStream`) between calls, so a beat comes out once, 2 to 4 s after it
+happened, under every host (Vital Recorder, the server, the Python package, a BedStream).
+It has no separate Python implementation; what it finds is measured in the openecg
+repository (MIT-BIH, NSTDB).

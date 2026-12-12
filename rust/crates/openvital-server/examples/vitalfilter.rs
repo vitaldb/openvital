@@ -69,6 +69,8 @@ fn main() {
         }
         std::fs::write(path, txt).expect("dump");
     }
+    let count = |t: u8| vital::split(&out).unwrap().iter().filter(|p| p.0 == t).count();
+    println!("out: {} track infos, {} records", count(vital::PKT_TRK), count(vital::PKT_REC));
     println!("{} packets in ({:.1} MB), {:.1} kB out, {:.2} s", n_in, body.len() as f64 / 1e6, out.len() as f64 / 1e3, secs);
     for (tid, (name, typ)) in &names {
         match stats.get(tid) {
