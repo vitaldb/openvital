@@ -39,6 +39,17 @@ pub fn new_session(modname: &str) -> Option<Session> {
     })
 }
 
+/// The built-in filter a name means: the name itself, or the name without the `filters.` /
+/// `filters/` prefix of the module path that older configs carry (`filters.abp_ppv`).
+/// None when it is not built in.
+pub fn builtin(modname: &str) -> Option<&str> {
+    if new_session(modname).is_some() {
+        return Some(modname);
+    }
+    let bare = modname.strip_prefix("filters.").or_else(|| modname.strip_prefix("filters/"))?;
+    new_session(bare).is_some().then_some(bare)
+}
+
 pub fn is_stateful(modname: &str) -> bool {
     !matches!(new_session(modname), Some(Session::Stateless) | None)
 }
@@ -177,6 +188,11 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
             let opt = posts.get("options").ok_or("'options'")?;
             let field = |k: &str| opt.get(k).ok_or_else(|| format!("'{k}'"));
             let text = |k: &str| field(k).map(|v| v.as_str().unwrap_or("").to_string());
+            // a number, or a number written as text (a host's config gives options as text)
+            let num = |v: &Value, what: &str| match v {
+                Value::String(t) => t.trim().parse::<f64>().map_err(|_| format!("{what} is not a number")),
+                v => num(v, what),
+            };
             let options = pkpd_3comp::Options {
                 model: text("model")?,
                 age: num(field("age")?, "age")?,

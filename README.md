@@ -1,6 +1,6 @@
 # openvital
 
-Open-source Python library for biosignal analysis. Provides signal processing utilities and clinical algorithm implementations for ECG, arterial blood pressure (ABP), photoplethysmography (PPG), capnography (CO₂), EEG, NIRS, and related vital-signs waveforms.
+Open-source library for biosignal analysis: a Rust core, used by a standalone filter server (`openvital`) and by the Python package. Provides signal processing utilities and clinical algorithm implementations for ECG, arterial blood pressure (ABP), photoplethysmography (PPG), capnography (CO₂), EEG, NIRS, and related vital-signs waveforms.
 
 `openvital` is the successor to [pyvital](https://github.com/vitaldb/pyvital) — same authors, broader scope. Where pyvital focused on ECG, openvital expands to cover the full multi-signal panel of a clinical patient monitor.
 
@@ -16,8 +16,8 @@ The built-in filters are compiled (Rust) and come inside the wheel, models inclu
 no scipy, torch or tensorflow is needed. Wheels exist per platform for every Python >= 3.8;
 installing from source needs a Rust toolchain.
 
-To run the filter server without Python at all, use the standalone `openvital`
-binary (see [rust/README.md](rust/README.md)): the same filters, the same protocol.
+The standalone `openvital` program runs the filter server on its own (see
+[rust/README.md](rust/README.md)): the same filters, the same protocol, nothing else to install.
 
 ## Migrating from pyvital
 
@@ -105,7 +105,11 @@ filter can return what numpy gave it (`openvital.clean_result`).
 ## Filter Server
 
 The server for production use is the standalone binary `openvital` (`openvital.exe` on Windows)
-([rust/README.md](rust/README.md)): one file, no Python, per-bed filter state, many beds in parallel.
+([rust/README.md](rust/README.md)): one file, per-bed filter state, many beds in parallel. A
+host that records many beds (vrnserver) runs it as a child process, `openvital --worker`, and
+passes vital packets over its pipe ([rust/docs/worker.md](rust/docs/worker.md)).
+
+Filters are named by their module name (`abp_ppv`); the older `filters.abp_ppv` still works.
 
 The Python package keeps its own server for existing setups and for filters written in Python:
 
@@ -113,8 +117,8 @@ The Python package keeps its own server for existing setups and for filters writ
 python -m openvital [filter_folder] [port]
 ```
 
-Both speak the same protocol, and `openvital --python URL` passes filters it does
-not have (yours) on to a Python server. The FHIR API below is served by the Python server only.
+Both speak the same protocol, and `openvital --forward URL` passes filters it does
+not have (yours) on to such a server (`--python URL` is the old name). The FHIR API below is served by the Python server only.
 
 ### Legacy JSON API
 

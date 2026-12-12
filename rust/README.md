@@ -1,11 +1,15 @@
 # openvital in Rust (stage 3: every filter)
 
-A filter server for many beds, speaking the wire protocol of `python -m openvital`
-(`GET /`, `POST /<modname>` with gzip JSON in and out).
+A filter server for many beds, speaking the openvital filter protocol (`GET /`,
+`POST /<modname>` with gzip JSON in and out; `python -m openvital` serves the same), and a
+worker for hosts that run the filters of their beds in a child process (`openvital --worker`,
+vital packets over its pipe: [docs/worker.md](docs/worker.md)).
+A filter is named by its module name (`abp_ppv`); the module path of older configs
+(`filters.abp_ppv`, `filters/abp_ppv`) means the same.
 
 - `crates/openvital-core` - signal helpers (`dsp.rs`), QRS detection and the AFib rule
   (QRS detection, QRS width and the AFib rules come from the crate `openecg-core` of the openecg repository, the same code the Python package openecg runs), the filters (`filters/`), and the
-  request layer (`api.rs`: parsed request in, the JSON text of the Python server out).
+  request layer (`api.rs`: parsed request in, the response JSON out).
   No global state: a filter that carries values between calls takes them in a state struct.
 - `crates/openvital-py` - the Python binding: the extension module `openvital._core`
   (PyO3, one abi3 build for every Python >= 3.8). The filters of the Python package call it,
@@ -15,7 +19,7 @@ A filter server for many beds, speaking the wire protocol of `python -m openvita
   for an hour are dropped. So `invokeid` must be unique per bed and filter instance.
   The other filters need no session.
 
-Every filter of the Python library is built in: `abp_ppv`, `pleth_pvi`, `pleth_dpop`,
+Every filter of openvital is built in: `abp_ppv`, `pleth_pvi`, `pleth_dpop`,
 `pleth_spi`, `pleth_ptt`, `ecg_hrv`, `ecg_qrs_detector`, `eeg_fft`, `pkpd_3comp`,
 `resp_compliance`, `nirs_cox`, `ecg_mtwa`, `ecg_annotator`, and the model filters `abp_hpi`,
 `sv_dlapco`, `ecg_classifier`, `ecg_beat_noise_detector`.
@@ -60,19 +64,20 @@ package. `tests/test_filters.py` runs on the package, and with `OPENVITAL_TEST_R
 reference. `parity_all.py` and `parity_edge.py` take `binding` in place of the server URL to
 compare the package, instead of the server, with the reference.
 
-## Python filters stay usable
+## Filters that are not built in
 
-The wire protocol is the one of `python -m openvital`, so a client cannot tell the servers
-apart. A filter that is not built in here - any filter a user wrote in Python - is passed
-on to a Python server running next to this one:
+`python -m openvital` speaks the same protocol, so a client cannot tell the servers apart. A
+filter that is not built in here - any filter a user wrote in Python - is passed on to such a
+server running next to this one:
 
     python -m openvital 3001 127.0.0.1 [FILTER_FOLDER] &
-    openvital 3000 0.0.0.0 --python http://127.0.0.1:3001
+    openvital 3000 0.0.0.0 --forward http://127.0.0.1:3001
 
-`GET /` then lists the built-in filters followed by those only the Python server has, and a
+`GET /` then lists the built-in filters followed by those only the other server has, and a
 `POST` for one of the latter is forwarded unchanged (request, answer and status code).
-A filter that exists on both sides is computed here. Without `--python`, a filter that is
-not built in answers 503, as the Python server does for a filter it could not load.
+A filter that exists on both sides is computed here. Without `--forward` (old name
+`--python`), a filter that is not built in answers 503, as `python -m openvital` does for a
+filter it could not load.
 
 ## Same numbers as the Python library
 

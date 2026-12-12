@@ -3,6 +3,7 @@ name = "openvital-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+build = "build.rs"
 description = "openvital filter server: many beds, per-session filter state"
 
 # the program is `openvital` (openvital.exe on Windows): the filter server is the product
@@ -18,3 +19,10 @@ flate2 = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

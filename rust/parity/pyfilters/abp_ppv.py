@@ -30,6 +30,8 @@ def run(inp, opt, cfg):
     st = cfg.setdefault('state', {})
     last_ppv = st.get('last_ppv', 0)
     last_spv = st.get('last_spv', 0)
+    rejected = st.get('rejected', 0)  # calls in a row whose breaths were all too far from the last value
+    candidates = 0
 
     trk_name = [k for k in inp][0]
     
@@ -148,32 +150,40 @@ def run(inp, opt, cfg):
         if not 0 < spv < 50:
             continue
 
-        # kalman filter
-        if last_ppv == 0: # first time
-            last_ppv = ppv
-        elif abs(last_ppv - ppv) <= 1.0:
-            ppv = last_ppv
-        elif abs(last_ppv - ppv) <= 25.0:  # ppv cannot be changed abruptly
-            ppv = (ppv + last_ppv) * 0.5
-            last_ppv = ppv
-        else:
-            continue
+        candidates += 1
 
-        if last_spv == 0: # first time
-            last_spv = spv
-        elif abs(last_spv - spv) <= 1.0:
-            spv = last_spv
-        elif abs(last_spv - spv) <= 25.0:  # ppv cannot be changed abruptly
-            spv = (spv + last_spv) * 0.5
-            last_spv = spv
-        else:
+        # a breath's value next to the last one: the same within 1, the mean within 25 (it
+        # cannot change abruptly); taken, and the last values moved, only if PPV and SPV both pass
+        def step(last, v):
+            if last == 0:  # first time
+                return v, v
+            if abs(last - v) <= 1.0:
+                return last, last
+            if abs(last - v) <= 25.0:
+                m = (v + last) * 0.5
+                return m, m
+            return None
+
+        p, s = step(last_ppv, ppv), step(last_spv, spv)
+        if p is None or s is None:
             continue
+        (ppv, last_ppv), (spv, last_spv) = p, s
 
         ppvs.append(ppv)
         spvs.append(spv)
 
+    # one value far off would reject every breath after it: after 3 calls in a row with all
+    # breaths rejected, the last values are dropped
+    if ppvs:
+        rejected = 0
+    elif candidates:
+        rejected += 1
+        if rejected >= 3:
+            last_ppv, last_spv, rejected = 0, 0, 0
+
     st['last_ppv'] = last_ppv
     st['last_spv'] = last_spv
+    st['rejected'] = rejected
 
     if not ppvs:  # no breath gave a usable value: report the respiratory rate only
         return [[], [], [{'dt': cfg['interval'], 'val': rr}]]

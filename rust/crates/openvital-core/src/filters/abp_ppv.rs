@@ -7,7 +7,15 @@ use crate::dsp::*;
 pub struct State {
     pub last_ppv: f64,
     pub last_spv: f64,
+    /// Calls in a row whose breaths all differed more than 25 from the last value. The last value
+    /// is then dropped (`RESET_AFTER`): one value far off would otherwise reject every breath
+    /// after it, for as long as the patient's PPV stays where it went (36 min on one case).
+    pub rejected: u32,
 }
+
+/// Calls in a row with every breath rejected against the last value before it is dropped (24 s).
+pub const RESET_AFTER: u32 = 3;
+const MAX_STEP: f64 = 25.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Output {
@@ -105,6 +113,7 @@ pub fn run_traced(vals: &[f64], srate: f64, st: &mut State, mut trace: Option<&m
     let steps = if m - 1 > 0 { ((m - 1) as f64 / 0.5).ceil() as i64 } else { 0 };
     let mut ppvs: Vec<f64> = vec![];
     let mut spvs: Vec<f64> = vec![];
+    let mut candidates = 0usize;
     for s in 0..steps {
         let ib = s as f64 * 0.5;
         let (from, to) = (ib * nsamp as f64, (ib + 1.0) * nsamp as f64);
@@ -134,28 +143,33 @@ pub fn run_traced(vals: &[f64], srate: f64, st: &mut State, mut trace: Option<&m
         if !(0.0 < spv && spv < 50.0) {
             continue;
         }
-        if st.last_ppv == 0.0 {
-            st.last_ppv = ppv;
-        } else if (st.last_ppv - ppv).abs() <= 1.0 {
-            ppv = st.last_ppv;
-        } else if (st.last_ppv - ppv).abs() <= 25.0 {
-            ppv = (ppv + st.last_ppv) * 0.5;
-            st.last_ppv = ppv;
-        } else {
-            continue;
-        }
-        if st.last_spv == 0.0 {
-            st.last_spv = spv;
-        } else if (st.last_spv - spv).abs() <= 1.0 {
-            spv = st.last_spv;
-        } else if (st.last_spv - spv).abs() <= 25.0 {
-            spv = (spv + st.last_spv) * 0.5;
-            st.last_spv = spv;
-        } else {
-            continue;
-        }
+        candidates += 1;
+        // the value of a breath next to the last one: the same within 1, the mean within 25;
+        // a breath is taken (and the last values move) only when PPV and SPV both pass
+        let step = |last: f64, v: f64| -> Option<(f64, f64)> {
+            if last == 0.0 {
+                Some((v, v))
+            } else if (last - v).abs() <= 1.0 {
+                Some((last, last))
+            } else if (last - v).abs() <= MAX_STEP {
+                let m = (v + last) * 0.5;
+                Some((m, m))
+            } else {
+                None
+            }
+        };
+        let (Some((p, lp)), Some((s, ls))) = (step(st.last_ppv, ppv), step(st.last_spv, spv)) else { continue };
+        (ppv, spv, st.last_ppv, st.last_spv) = (p, s, lp, ls);
         ppvs.push(ppv);
         spvs.push(spv);
+    }
+    if !ppvs.is_empty() {
+        st.rejected = 0;
+    } else if candidates > 0 {
+        st.rejected += 1;
+        if st.rejected >= RESET_AFTER {
+            (st.last_ppv, st.last_spv, st.rejected) = (0.0, 0.0, 0);
+        }
     }
     Ok(Some(Output { ppv: median(&ppvs), spv: median(&spvs), rr }))
 }

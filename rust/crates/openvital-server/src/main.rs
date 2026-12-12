@@ -1,18 +1,21 @@
 //! openvital filter server.
 //!
-//! Wire protocol of `python -m openvital` (what Vital Recorder speaks):
+//! The openvital filter protocol over HTTP (what Vital Recorder speaks):
 //!   GET  /            -> JSON list of filters
 //!   POST /<modname>   -> gzip JSON {invokeid, inputs, interval, overlap, options} in, gzip JSON out
-//! Unlike the Python server, values a filter carries from one call to the next live in a
-//! session keyed by (filter, invokeid), so many beds can share one process without their
+//! `<modname>` is the filter's name (`abp_ppv`); the old module path (`filters.abp_ppv`,
+//! `filters/abp_ppv`) means the same. Values a filter carries from one call to the next live
+//! in a session keyed by (filter, invokeid), so many beds share one process without their
 //! states mixing. Idle sessions are dropped after SESSION_TTL.
 //!
-//!   openvital [PORT] [HOST] [--python URL]      (defaults 3000, 0.0.0.0)
+//!   openvital [PORT] [HOST] [--forward URL]     (defaults 3000, 0.0.0.0)
+//!   openvital --worker [--threads N]            (a host's filter process, see worker.rs)
 //!
-//! `--python http://127.0.0.1:3001` names a `python -m openvital` server running next to this
-//! one. A filter that is not built in here (the model filters, and any filter a user wrote in
-//! Python) is passed on to it unchanged and listed by `GET /`, so clients see one server with
-//! every filter. A filter that exists on both sides is computed here.
+//! `--forward http://127.0.0.1:3001` names another filter server speaking the same protocol,
+//! running next to this one (e.g. `python -m openvital` with filters users wrote). A filter
+//! that is not built in here is passed on to it unchanged and listed by `GET /`, so clients
+//! see one server with every filter. A filter that exists on both sides is computed here.
+//! `--python URL` is the old name of `--forward`.
 
 use axum::{
     body::Bytes,
@@ -35,7 +38,7 @@ use std::{
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(3600);
-const PYTHON_TIMEOUT: Duration = Duration::from_secs(60);
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Entry {
     session: Arc<Mutex<Session>>,
@@ -45,23 +48,23 @@ struct Entry {
 #[derive(Clone)]
 struct App {
     sessions: Arc<Mutex<HashMap<(String, String), Entry>>>,
-    /// The Python filter server that computes what is not built in here.
-    python: Option<Arc<Python>>,
+    /// The server that computes what is not built in here.
+    forward: Option<Arc<Forward>>,
 }
 
-struct Python {
+struct Forward {
     url: String,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
-impl Python {
+impl Forward {
     async fn send(&self, method: Method, path: &str, body: Bytes) -> Result<(StatusCode, Bytes), String> {
         let req = Request::builder()
             .method(method)
             .uri(format!("{}/{}", self.url, path))
             .body(Full::new(body))
             .map_err(|e| e.to_string())?;
-        let resp = tokio::time::timeout(PYTHON_TIMEOUT, self.client.request(req))
+        let resp = tokio::time::timeout(FORWARD_TIMEOUT, self.client.request(req))
             .await
             .map_err(|_| "timed out".to_string())?
             .map_err(|e| e.to_string())?;
@@ -71,19 +74,19 @@ impl Python {
     }
 }
 
-/// `GET /`: the built-in filters, then those only the Python server has.
+/// `GET /`: the built-in filters, then those only the forward server has.
 async fn list(State(app): State<App>) -> Response {
     let mut all: Vec<Value> = serde_json::from_str(api::FILTER_LIST).unwrap();
-    if let Some(py) = &app.python {
-        match py.send(Method::GET, "", Bytes::new()).await {
+    if let Some(fw) = &app.forward {
+        match fw.send(Method::GET, "", Bytes::new()).await {
             Ok((s, body)) if s.is_success() => match serde_json::from_slice::<Vec<Value>>(&body) {
                 Ok(theirs) => all.extend(theirs.into_iter().filter(|f| {
-                    f.get("modname").and_then(Value::as_str).is_some_and(|m| api::new_session(m).is_none())
+                    f.get("modname").and_then(Value::as_str).is_some_and(|m| api::builtin(m).is_none())
                 })),
-                Err(e) => eprintln!("python server: filter list is not JSON: {e}"),
+                Err(e) => eprintln!("forward server: filter list is not JSON: {e}"),
             },
-            Ok((s, _)) => eprintln!("python server: filter list: HTTP {s}"),
-            Err(e) => eprintln!("python server: filter list: {e}"),
+            Ok((s, _)) => eprintln!("forward server: filter list: HTTP {s}"),
+            Err(e) => eprintln!("forward server: filter list: {e}"),
         }
     }
     ([(header::CONTENT_TYPE, "application/json")], Value::Array(all).to_string()).into_response()
@@ -102,21 +105,21 @@ fn gzip(raw: &[u8]) -> Vec<u8> {
 }
 
 async fn invoke(State(app): State<App>, Path(modname): Path<String>, body: Bytes) -> Response {
-    let modname = modname.rsplit('/').next().unwrap_or("").to_string();
-    if api::new_session(&modname).is_none() {
-        if let Some(py) = &app.python {
-            // not built in: the Python server computes it (request and answer pass through as they are)
-            return match py.send(Method::POST, &modname, body).await {
+    let Some(builtin) = api::builtin(&modname) else {
+        if let Some(fw) = &app.forward {
+            // not built in: the forward server computes it (request and answer pass through as they are)
+            return match fw.send(Method::POST, &modname, body).await {
                 Ok((status, out)) => (status, [(header::CONTENT_TYPE, "application/octet-stream")], out).into_response(),
                 Err(e) => {
-                    eprintln!("filter '{modname}': python server: {e}");
+                    eprintln!("filter '{modname}': forward server: {e}");
                     StatusCode::BAD_GATEWAY.into_response()
                 }
             };
         }
         let msg = json!({"error": format!("filter '{modname}' is not loaded.")}).to_string();
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, "application/json")], msg).into_response();
-    }
+    };
+    let modname = builtin.to_string();
     let posts: Value = match gunzip(&body).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
         Ok(v) => v,
         Err(e) => {
@@ -159,14 +162,25 @@ async fn invoke(State(app): State<App>, Path(modname): Path<String>, body: Bytes
     }
 }
 
-#[tokio::main]
-async fn main() {
+mod worker;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--worker") {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let threads = args.iter().position(|a| a == "--threads").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or((cores - 1).clamp(1, 16));
+        worker::run(threads);
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(serve());
+}
+
+async fn serve() {
     let (mut port, mut host) = (3000u16, "0.0.0.0".to_string());
-    let mut python_url: Option<String> = None;
+    let mut forward_url: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--python" {
-            python_url = args.next().map(|u| u.trim_end_matches('/').to_string());
+        if a == "--forward" || a == "--python" {
+            forward_url = args.next().map(|u| u.trim_end_matches('/').to_string());
         } else if let Ok(p) = a.parse::<u16>() {
             port = p;
         } else if a == "localhost" {
@@ -175,11 +189,11 @@ async fn main() {
             host = a;
         }
     }
-    let python = python_url.map(|url| {
+    let forward = forward_url.map(|url| {
         println!("filters that are not built in go to {url}");
-        Arc::new(Python { url, client: Client::builder(TokioExecutor::new()).build_http() })
+        Arc::new(Forward { url, client: Client::builder(TokioExecutor::new()).build_http() })
     });
-    let app = App { sessions: Default::default(), python };
+    let app = App { sessions: Default::default(), forward };
     let sweep = app.clone();
     tokio::spawn(async move {
         loop {

@@ -48,6 +48,8 @@ struct Filt {
     inputs: Vec<Io>,
     outputs: Vec<Io>,
     session: Session,
+    /// the request's "options" (e.g. abp_ppv's method)
+    options: Value,
     start: f64,
     /// what the last window said
     msg: String,
@@ -64,9 +66,9 @@ struct Track {
     data: Data,
 }
 
-/// Can a BedStream run `modname`?
+/// Can a BedStream run `modname`? (also with the old `filters.` prefix)
 pub fn is_filter(modname: &str) -> bool {
-    api::new_session(modname).is_some()
+    api::builtin(modname).is_some()
 }
 
 pub struct BedStream {
@@ -119,6 +121,12 @@ fn fit(t: &Trk, want: &str) -> Option<u8> {
 impl BedStream {
     /// A bed with the given built-in filters (module names, e.g. "sv_dlapco").
     pub fn new(modnames: &[&str], cfg: Config) -> Res<Self> {
+        let filters: Vec<(&str, Value)> = modnames.iter().map(|m| (*m, json!({}))).collect();
+        Self::with_options(&filters, cfg)
+    }
+
+    /// As `new`, with each filter's options (a JSON object, as the HTTP request's "options").
+    pub fn with_options(filters: &[(&str, Value)], cfg: Config) -> Res<Self> {
         let list: Vec<Value> = serde_json::from_str(api::FILTER_LIST).map_err(|e| e.to_string())?;
         let ios = |o: &Value, k: &str| -> Vec<Io> {
             let it = o[k].as_array().into_iter().flatten();
@@ -135,14 +143,18 @@ impl BedStream {
             .collect()
         };
         let mut filts = Vec::new();
-        for m in modnames {
+        for (m, options) in filters {
+            let m = &api::builtin(m).ok_or_else(|| format!("no built-in filter named '{m}'"))?;
+            if !options.is_object() {
+                return Err(format!("filter '{m}': options must be an object"));
+            }
             let o = list.iter().find(|o| o["modname"] == *m).ok_or_else(|| format!("no built-in filter named '{m}'"))?;
             let (interval, overlap) = (o["interval"].as_f64().unwrap_or(10.0), o["overlap"].as_f64().unwrap_or(0.0));
             if !(interval > 0.0) || overlap >= interval {
                 return Err(format!("filter '{m}': interval {interval}, overlap {overlap}"));
             }
             let session = api::new_session(m).ok_or_else(|| format!("no built-in filter named '{m}'"))?;
-            filts.push(Filt { modname: m.to_string(), interval, overlap, inputs: ios(o, "inputs"), outputs: ios(o, "outputs"), session, start: 0.0, msg: String::new() });
+            filts.push(Filt { modname: m.to_string(), interval, overlap, inputs: ios(o, "inputs"), outputs: ios(o, "outputs"), session, options: options.clone(), start: 0.0, msg: String::new() });
         }
         let keep = filts.iter().map(|f| f.interval).fold(0.0, f64::max) + 15.0 + cfg.lag;
         Ok(BedStream { cfg, filts, tracks: Vec::new(), first: 0.0, now: 0.0, keep, dev_sent: false })
@@ -309,7 +321,7 @@ impl BedStream {
             return;
         };
         let f = &mut self.filts[k];
-        let post = json!({ "interval": f.interval, "overlap": f.overlap, "invokeid": 0, "inputs": inputs, "options": {} });
+        let post = json!({ "interval": f.interval, "overlap": f.overlap, "invokeid": 0, "inputs": inputs, "options": f.options });
         let (modname, session) = (&f.modname, &mut f.session);
         let ret = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| api::invoke(modname, session, &post)));
         let text = match ret {
