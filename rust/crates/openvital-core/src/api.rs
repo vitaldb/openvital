@@ -204,15 +204,15 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
         }
         ("ecg_classifier", _) => {
             let (vals, srate) = first_wave!();
-            ecg_classifier::run(&vals, srate)?
+            ecg_classifier::run(&vals, srate, num(overlap_v, "overlap")?)?
         }
         ("ecg_beat_noise_detector", _) => match wave(nth(inputs, 0)?)? {
-            Some((vals, srate)) => ecg_beat_noise_detector::run(&vals, srate)?,
+            Some((vals, srate)) => ecg_beat_noise_detector::run(&vals, srate, num(overlap_v, "overlap")?)?,
             None => Out::Tracks(vec![vec![]]),
         },
         ("ecg_annotator", _) => {
             let (vals, srate) = first_wave!();
-            ecg_annotator::run(&vals, srate)?
+            ecg_annotator::run(&vals, srate, num(overlap_v, "overlap")?)?
         }
         ("ecg_mtwa", _) => {
             let (vals, srate) = first_wave!();

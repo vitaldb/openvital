@@ -343,7 +343,9 @@ def run(inp, opt, cfg):
             for peak, pred_id in zip(valid_peaks, predictions):
                 predictions_dict[peak] = pred_id
                 label = class_names.get(pred_id)
-                if label and label != 'P': # P-beat는 결과에 저장하지 않음
+                # the window before gave the beats of its last `overlap` seconds, except those
+                # of its last second: given again here they were in the track twice
+                if label and label != 'P' and not (peak / srate < cfg['overlap'] - 1): # P-beat는 결과에 저장하지 않음
                     out_bstr.append({'dt': peak / srate, 'val': label})
 
     # --- 2. 노이즈 구간 분석 (Noise Detection) ---
@@ -367,6 +369,11 @@ def run(inp, opt, cfg):
     merged_noise = merge_intervals(all_noise_intervals)
     out_noise = []
     for i, (start_sample, end_sample) in enumerate(merged_noise):
+        # noise up to `overlap` was reported by the window before
+        first = int(round(cfg['overlap'] * srate))
+        if end_sample <= first:
+            continue
+        start_sample = max(start_sample, first)
         out_noise.append({'dt': start_sample / srate, 'val': f'Noise_start{i+1}'})
         out_noise.append({'dt': end_sample / srate, 'val': f'Noise_end{i+1}'})
 

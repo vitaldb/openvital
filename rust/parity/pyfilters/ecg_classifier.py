@@ -88,6 +88,10 @@ def run(inp, opt, cfg):
                 s = 'V'
             else:
                 continue
+            # the window before gave the beats of its last `overlap` seconds, except those of
+            # its last second: given again here they were in the track twice
+            if xpeaks[i] / srate < cfg['overlap'] - 1:
+                continue
             out_bstr.append({'dt': xpeaks[i] / srate, 'val': s})
             out_bnum.append({'dt': xpeaks[i] / srate, 'val': int(y[i])})
 

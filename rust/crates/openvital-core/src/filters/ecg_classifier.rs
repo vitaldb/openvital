@@ -50,7 +50,7 @@ fn min_max(seg: &[f64]) -> (f64, f64) {
     (seg.iter().cloned().fold(f64::INFINITY, f64::min), seg.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
 }
 
-pub fn run(vals: &[f64], srate: f64) -> Res<Out> {
+pub fn run(vals: &[f64], srate: f64, overlap: f64) -> Res<Out> {
     let data = resample_hz(&interp_undefined(vals), srate, 100.0);
     let srate = 100usize;
     if data.len() < 200 {
@@ -76,6 +76,12 @@ pub fn run(vals: &[f64], srate: f64) -> Res<Out> {
         x.iter_mut().for_each(|v| *v /= hi);
         let y = argmax32(&beat_logits(&x)?);
         let Some(s) = ["N", "S", "V"].get(y) else { continue };
+        // The window before gave the beats of its last `overlap` seconds, except those of its
+        // last second (a beat needs a second of signal after it): given again here they were in
+        // the track twice (23 % of the beats at 15 s / 5 s).
+        if (peak as f64 / srate as f64) < overlap - 1.0 {
+            continue;
+        }
         let dt = N::F(peak as f64 / srate as f64);
         bstr.push((dt.clone(), N::S(s.to_string())));
         bnum.push((dt, N::I(y as i64)));

@@ -100,7 +100,7 @@ fn symmetry(first: i64, mid: i64, last: i64) -> Res<f64> {
     Ok(num as f64 / den as f64)
 }
 
-pub fn run(vals: &[f64], srate: f64) -> Res<Out> {
+pub fn run(vals: &[f64], srate: f64, overlap: f64) -> Res<Out> {
     let data = interp_undefined(vals);
     let min_hr = 40.0;
     let mut max_hr = 200.0;
@@ -322,5 +322,8 @@ pub fn run(vals: &[f64], srate: f64) -> Res<Out> {
     for v in vpclist {
         push(v, "A");
     }
+    // The first `overlap` seconds are the end of the window before, which annotated them:
+    // given again here the annotations were in the track twice (7 % at 30 s / 3 s).
+    ann.retain(|(dt, _)| !matches!(dt, N::F(t) if *t < overlap));
     Ok(Out::Tracks(vec![ann]))
 }

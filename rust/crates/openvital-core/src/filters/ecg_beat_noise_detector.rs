@@ -187,7 +187,7 @@ fn amp_variation(x: &[f64], pred: &BTreeMap<usize, usize>, srate: usize, ratio: 
     Ok(if lo > 1e-6 && hi / lo > ratio { vec![[0, x.len()]] } else { vec![] })
 }
 
-pub fn run(vals: &[f64], srate_orig: f64) -> Res<Out> {
+pub fn run(vals: &[f64], srate_orig: f64, overlap: f64) -> Res<Out> {
     let empty = Out::Tracks(vec![vec![]]);
     let mut data = interp_undefined(vals);
     if data.is_empty() || data.iter().any(|v| v.is_nan()) {
@@ -227,7 +227,10 @@ pub fn run(vals: &[f64], srate_orig: f64) -> Res<Out> {
         let x: Vec<f32> = filtered.iter().map(|v| ((v - lo) / r) as f32).collect();
         let c = argmax32(&logits(&x)?);
         pred.insert(peak, c);
-        if c != P_ {
+        // The window before gave the beats of its last `overlap` seconds, except those of its
+        // last second (a beat needs a second of signal after it): given again here they were in
+        // the track twice (21 % of the records at 15 s / 5 s).
+        if c != P_ && !((peak as f64 / srate as f64) < overlap - 1.0) {
             track.push((N::F(peak as f64 / srate as f64), N::S(NAMES[c].to_string())));
         }
     }
@@ -252,7 +255,12 @@ pub fn run(vals: &[f64], srate_orig: f64) -> Res<Out> {
         }
     }
     for (i, iv) in merged.iter().enumerate() {
-        track.push((N::F(iv[0] as f64 / srate as f64), N::S(format!("Noise_start{}", i + 1))));
+        // noise up to `overlap` was reported by the window before: an interval begins there at the earliest
+        let from = (overlap * srate as f64).round() as usize;
+        if iv[1] <= from {
+            continue;
+        }
+        track.push((N::F(iv[0].max(from) as f64 / srate as f64), N::S(format!("Noise_start{}", i + 1))));
         track.push((N::F(iv[1] as f64 / srate as f64), N::S(format!("Noise_end{}", i + 1))));
     }
     Ok(Out::Tracks(vec![track]))

@@ -333,4 +333,7 @@ def run(inp, opt, cfg):
     for n in range(len(vpclist)):
         ret_ann.append({"dt": vpclist[n] / srate, "val": 'A'})
 
+    # the first `overlap` seconds are the end of the window before, which annotated them:
+    # given again here the annotations were in the track twice
+    ret_ann = [a for a in ret_ann if not a['dt'] < cfg['overlap']]
     return [ret_ann]
