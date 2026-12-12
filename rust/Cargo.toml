@@ -5,3 +5,8 @@ members = ["crates/openvital-core", "crates/openvital-server", "crates/openvital
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[workspace.package]
+# The same as pyproject.toml (checked by a test in openvital-server): an archive of rust/ alone
+# has no pyproject.toml, and the worker then names this version.
+version = "0.4.0"

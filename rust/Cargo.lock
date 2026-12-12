@@ -466,7 +466,7 @@ source = "git+https://github.com/vitaldb/openecg?tag=core-v0.6.0#60803f24b248637
 
 [[package]]
 name = "openvital-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "libm",
  "openecg-core",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "openvital-py"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "openvital-core",
  "pyo3",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "openvital-server"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "flate2",

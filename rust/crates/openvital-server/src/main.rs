@@ -164,31 +164,78 @@ async fn invoke(State(app): State<App>, Path(modname): Path<String>, body: Bytes
 
 mod worker;
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--worker") {
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let threads = args.iter().position(|a| a == "--threads").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or((cores - 1).clamp(1, 16));
-        worker::run(threads);
-    }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(serve());
+const USAGE: &str = "\
+usage: openvital [PORT] [HOST | localhost] [--forward URL]   HTTP server (default 0.0.0.0:3000)
+       openvital --worker [--threads N]                      filter worker over stdin/stdout
+       openvital --version | --help";
+
+struct Serve {
+    host: String,
+    port: u16,
+    forward_url: Option<String>,
 }
 
-async fn serve() {
-    let (mut port, mut host) = (3000u16, "0.0.0.0".to_string());
-    let mut forward_url: Option<String> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        if a == "--forward" || a == "--python" {
-            forward_url = args.next().map(|u| u.trim_end_matches('/').to_string());
-        } else if let Ok(p) = a.parse::<u16>() {
-            port = p;
-        } else if a == "localhost" {
-            host = "127.0.0.1".into();
-        } else if a.parse::<std::net::Ipv4Addr>().is_ok() {
-            host = a;
+enum Mode {
+    Serve(Serve),
+    Worker(usize),
+    Exit(i32),
+}
+
+/// Every argument must be known: an unknown one (a typo, `-v`) is an error, not a server
+/// started on the default port.
+fn parse(args: &[String]) -> Result<Mode, String> {
+    let mut sv = Serve { host: "0.0.0.0".into(), port: 3000, forward_url: None };
+    let (mut worker, mut threads) = (false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--version" | "-V" => {
+                println!("openvital {} (openecg {}, {}-{})", env!("OPENVITAL_VERSION"), env!("OPENECG_VERSION"), std::env::consts::ARCH, std::env::consts::OS);
+                return Ok(Mode::Exit(0));
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(Mode::Exit(0));
+            }
+            "--worker" => worker = true,
+            "--threads" => {
+                let v = it.next().ok_or("--threads needs a number")?;
+                threads = Some(v.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--threads: not a positive number: {v}"))?);
+            }
+            "--forward" | "--python" => {
+                let v = it.next().ok_or_else(|| format!("{a} needs a URL"))?;
+                sv.forward_url = Some(v.trim_end_matches('/').to_string());
+            }
+            "localhost" => sv.host = "127.0.0.1".into(),
+            _ if a.parse::<u16>().is_ok() => sv.port = a.parse().unwrap(),
+            _ if a.parse::<std::net::Ipv4Addr>().is_ok() => sv.host = a.clone(),
+            _ => return Err(format!("unknown argument: {a}")),
         }
     }
+    if worker {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        return Ok(Mode::Worker(threads.unwrap_or((cores - 1).clamp(1, 16))));
+    }
+    if threads.is_some() {
+        return Err("--threads is for --worker".into());
+    }
+    Ok(Mode::Serve(sv))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse(&args) {
+        Ok(Mode::Worker(threads)) => worker::run(threads),
+        Ok(Mode::Serve(sv)) => tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(serve(sv)),
+        Ok(Mode::Exit(code)) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("openvital: {e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn serve(Serve { host, port, forward_url }: Serve) {
     let forward = forward_url.map(|url| {
         println!("filters that are not built in go to {url}");
         Arc::new(Forward { url, client: Client::builder(TokioExecutor::new()).build_http() })
@@ -209,4 +256,34 @@ async fn serve() {
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.expect("bind");
     println!("serving on http://{host}:{port}");
     axum::serve(listener, router).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn crate_version_is_the_package_version() {
+        let py = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../pyproject.toml");
+        let Ok(s) = std::fs::read_to_string(&py) else { return };
+        let v = s.lines().find_map(|l| l.strip_prefix("version = ")).map(|v| v.trim_matches('"')).unwrap();
+        assert_eq!(v, env!("CARGO_PKG_VERSION"), "set [workspace.package] version in rust/Cargo.toml to pyproject's");
+    }
+
+    #[test]
+    fn unknown_arguments_are_errors() {
+        for bad in ["--bogus", "-v", "--threads 2", "--worker --threads 0", "--forward", "3000 nohost"] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+        match parse(&args("3001 localhost --forward http://x:1/")) {
+            Ok(Mode::Serve(s)) => assert_eq!((s.host.as_str(), s.port, s.forward_url.as_deref()), ("127.0.0.1", 3001, Some("http://x:1"))),
+            _ => panic!(),
+        }
+        assert!(matches!(parse(&args("--worker --threads 3")), Ok(Mode::Worker(3))));
+        assert!(matches!(parse(&[]), Ok(Mode::Serve(_))));
+    }
 }

@@ -85,6 +85,9 @@ A filter that exists on both sides is computed here. Without `--forward` (old na
 `--python`), a filter that is not built in answers 503, as `python -m openvital` does for a
 filter it could not load.
 
+`openvital --version` prints the build (as the worker's HELLO names it). An argument it does not
+know is an error (exit 2, with the usage), not a server started on the default port.
+
 ## Same numbers as the Python library
 
 Since the fixes of 2026-12-12 the Python library and this port compute the same thing; the
