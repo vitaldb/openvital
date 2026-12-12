@@ -28,9 +28,12 @@ Not yet: the `/fhir/...` endpoints.
 The model filters need no ML runtime. `nn.rs` has the few 1-D layers their networks use
 (convolution, batch normalisation, pooling, linear, the attention of the non-local block), in
 float32 as torch and keras compute, and the weights are embedded in the binary from
-`crates/openvital-core/weights/*.ovw` (3.7 MB). `parity/export_weights.py` writes those files
+`crates/openvital-core/weights/*.ovw` (1.7 MB). `parity/export_weights.py` writes those files
 from `parity/pyfilters/*.pth` and `*.h5` - rerun it when a model changes (once in an
-environment with torch, once in one with keras).
+environment with torch, once in one with keras). `parity/quantize_weights.py` then stores two
+of them smaller; the core turns them back into float32 when it loads them:
+`abp_hpi.ovw` as float16 (`f16`), `sv_dlapco.ovw` as int8 per output channel except the
+demographic layer `fnn.` (`int8 fnn.`; 0.62 MB instead of 1.10 MB as float16).
 
 `GET /` returns `crates/openvital-core/filters.json`. It is also where the Python package
 takes each filter's `cfg` from. It was written from the `cfg` of the Python reference
@@ -135,7 +138,7 @@ Results (2026-12-12, after the fixes; VitalDB Open: 12 cases at 500 Hz ECG / ple
 | `ecg_mtwa` | 283 | 100 % | waves compared sample by sample, largest difference 8e-8 |
 | `ecg_annotator` | 480 | 99.8 % | 1 window, see below |
 | `abp_hpi` | 1,800 | 100 % | `parity_abp_hpi.py`: 20-s windows of adjacent pieces; 592 with a value, all identical |
-| `sv_dlapco` | 180 | 100 % | within 1e-3 (float32); largest relative difference 4e-7; with and without demographics |
+| `sv_dlapco` | 2,280 | 18.8 % | int8 weights (see above); largest relative difference 2.4e-2; with and without demographics. Against float32 weights on 46,558 20-s windows: SV differs by 0.3 mL on average, 1.3 mL at the 99th percentile, 2.6 mL at most (float16: 0.02 / 0.06 / 0.5 mL) |
 | `ecg_classifier` | 480 | 100 % | 16,584 labels; Python side in an environment with keras |
 | `ecg_beat_noise_detector` | - | - | not compared since 2026-12-13: replaced by openecg (see the module); the Python reference is the old filter |
 
