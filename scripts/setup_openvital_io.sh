@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 #
+# REMOVED 2026-12-13: api.openvital.io no longer exists (see OPENVITAL_IO.md). Do not run.
+echo "api.openvital.io was removed on 2026-12-13; this script is kept only as a record." >&2
+exit 1
+#
 # Idempotent setup for api.openvital.io as a second custom domain on the
 # existing API Gateway v2 (HTTP API) that currently serves
 # filter.vitaldb.net. Every step is gated by a "does it already exist?"

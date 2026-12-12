@@ -1,5 +1,11 @@
 # Running openvital filter server on AWS Lambda
 
+> **Retired (2026-12-13).** `filter.vitaldb.net` is moving to the Rust `openvital` server on the
+> VitalDB web server (EC2 `vitaldb-node`: systemd unit `openvital-filter`, 127.0.0.1:3100 behind
+> nginx and the Cloudflare tunnel). After the DNS switch the Lambda `openvital-filter`, its HTTP
+> API and the ECR repository `openvital-filter` are deleted, and with them this file,
+> `Dockerfile` and `scripts/deploy_lambda.sh`. Kept until then as the record of the Lambda.
+
 This document records the design choices and operational notes for the
 Lambda deployment of `python -m openvital`. Update this file whenever
 behavior that affects the Lambda container changes.

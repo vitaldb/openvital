@@ -139,6 +139,9 @@ interoperate with `api.vitaldb.net/fhir` (same `valueSampledData` encoding —
   `Observation`s with LOINC-coded outputs. Filter names use hyphens
   (`ecg-qrs-detector`) where module names use underscores.
 
+No public FHIR endpoint is hosted (the former `api.openvital.io` was removed on 2026-12-13):
+run `python -m openvital` yourself to use it. The Rust server does not have it.
+
 Example::
 
     curl -X POST https://your.host/fhir/\$ecg-qrs-detector \

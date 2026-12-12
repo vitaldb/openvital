@@ -1,5 +1,10 @@
 # openvital.io — serverless hosting on AWS
 
+> **Removed (2026-12-13).** `api.openvital.io` no longer exists: its Route 53 records and API
+> Gateway custom domain are deleted (the certificate follows). There is no public FHIR endpoint;
+> the FHIR API is served only by a `python -m openvital` you run yourself. This file and
+> `scripts/setup_openvital_io.sh` are kept only as a record; do not run the script.
+
 How the public `api.openvital.io` domain is fronted by the same Lambda
 container that already serves `filter.vitaldb.net`. Refer to
 [`LAMBDA.md`](LAMBDA.md) for the container itself; this file covers the
