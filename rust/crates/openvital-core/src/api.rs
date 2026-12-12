@@ -148,7 +148,7 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
         }
         ("ecg_qrs_detector", _) => {
             let (vals, srate) = first_wave!();
-            ecg_qrs_detector::run(&vals, srate)?
+            ecg_qrs_detector::run(&vals, srate, num(overlap_v, "overlap")?)?
         }
         ("eeg_fft", _) => {
             let (vals, srate) = first_wave!();

@@ -57,6 +57,10 @@ def run(inp, opt, cfg):
     ret_qrsw = []
     for idx, w_ms in zip(r_list, w_list):
         dt = idx / srate
+        # the first `overlap` seconds are the end of the window before, which gave their
+        # beats: given again here they were in the track twice (8 % too many beats)
+        if dt < cfg['overlap']:
+            continue
         ret_rpeak.append({'dt': dt, 'val': 1})
         ret_qrsw.append({'dt': dt, 'val': float(w_ms)})
 
