@@ -1,10 +1,11 @@
 //! R peaks, QRS widths and the rule-based AFib decision, from openecg's streaming detector
 //! (`openecg_core::QrsStream`).
 //!
-//! The filter is called every second with the last 4 s (interval 4 s, overlap 3 s) and keeps
+//! The filter is called every second with the last 5 s (interval 5 s, overlap 4 s) and keeps
 //! the detector between calls: the second that is new goes into it, and it gives the beats
-//! that became final, which are 1.5 to 2.5 s old and so lie in the window. A beat comes out
-//! once, 2 to 4 s after it happened. Whether a call continues the one before is seen from
+//! that became final. Most are 1.5 to 2.5 s old; none is older than the detector's
+//! `max_delay_s` (4 s), so with the 1-s step every beat lies in the window. A beat comes out
+//! once, 1 to 5 s after it happened. Whether a call continues the one before is seen from
 //! the overlap: its samples are those the call before ended with. If not (the first call, a
 //! break, another sample rate) the detector starts again on the whole window.
 //!
@@ -74,9 +75,9 @@ pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
         }
         art.push((N::F(dt), N::I(b.is_artifact() as i64)));
     }
-    // An AFib window is judged when its beats are final (lookahead and step of the detector,
-    // 3 s to be sure) and is given at its end, which lies in this window.
-    let (win, hop, wait) = ((AFIB_WIN * srate).round() as u64, ((AFIB_HOP * srate).round() as u64).max(1), (3.0 * srate).round() as u64);
+    // An AFib window is judged when no beat of it can come any more (the detector's
+    // `max_delay_s`) and is given at its end, which lies in this window.
+    let (win, hop, wait) = ((AFIB_WIN * srate).round() as u64, ((AFIB_HOP * srate).round() as u64).max(1), (p.max_delay_s * srate).round() as u64);
     while seen >= st.afib_end + wait {
         let lo = st.afib_end.saturating_sub(win);
         while st.beats.front().is_some_and(|b| b.0 < lo) {

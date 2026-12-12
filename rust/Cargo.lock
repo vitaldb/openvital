@@ -413,8 +413,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openecg-core"
-version = "0.3.0"
-source = "git+https://github.com/vitaldb/openecg?tag=core-v0.3.0#7ad6baf25f75620134054aaf2f7099a9b6208ad4"
+version = "0.5.0"
+source = "git+https://github.com/vitaldb/openecg?tag=core-v0.5.0#8a3c16f8ec7ada79b0df8ef178c0dfc50610df31"
 
 [[package]]
 name = "openvital-core"
