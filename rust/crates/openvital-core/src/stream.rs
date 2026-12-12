@@ -253,7 +253,7 @@ impl BedStream {
             if oldest.is_finite() && self.filts[k].start + self.filts[k].interval < oldest {
                 self.filts[k].start = oldest;
             }
-            while self.now >= self.filts[k].start + self.filts[k].interval + self.cfg.lag {
+            while self.now >= self.filts[k].start + self.filts[k].interval + self.cfg.lag && self.ready(k, self.filts[k].start + self.filts[k].interval) {
                 let (t0, t1) = (self.filts[k].start, self.filts[k].start + self.filts[k].interval);
                 self.filts[k].start = t1 - self.filts[k].overlap;
                 self.window(k, t0, t1, &mut out);
@@ -279,6 +279,27 @@ impl BedStream {
             }
         }
         Ok(out)
+    }
+
+    /// Have the waves filter `k` reads come as far as `t1`? A device's wave can be seconds
+    /// behind the bed's other tracks: a window run before it is there ends in missing samples,
+    /// and a filter that goes on from call to call (ecg_qrs_detector) then finds its overlap
+    /// changed at the next call and starts again every time. A wave that stays away is waited
+    /// for `WAVE_WAIT` seconds.
+    fn ready(&self, k: usize, t1: f64) -> bool {
+        const WAVE_WAIT: f64 = 10.0;
+        if self.now >= t1 + WAVE_WAIT {
+            return true;
+        }
+        self.filts[k].inputs.iter().filter(|i| i.typ == vital::TYPE_WAV).all(|inp| {
+            let want = inp.name.to_uppercase();
+            let found = self.tracks.iter().filter(|t| t.trk.rec_type == inp.typ).filter_map(|t| fit(&Trk { name: t.trk.name.to_uppercase(), ..t.trk.clone() }, &want).map(|r| (r, t))).min_by_key(|(r, _)| *r);
+            match found {
+                // half a sample short is there
+                Some((_, Track { trk, data: Data::Wav(q) })) => q.back().is_some_and(|r| r.0 + (r.1.len() as f64 + 0.5) / trk.srate as f64 >= t1),
+                _ => true, // no such track: the window says so
+            }
+        })
     }
 
     /// One window of filter `k`: its inputs, the call, its outputs appended to `out`.
@@ -651,7 +672,7 @@ mod tests {
         let mut bed = BedStream::new(&["ecg_qrs_detector"], Config::default()).unwrap();
         let mut frame = Vec::new();
         Trk { tid: 2, rec_type: vital::TYPE_WAV, fmt: 1, name: "ECG_II".into(), srate: 250.0, gain: 1.0, ..Default::default() }.encode_into(&mut frame);
-        let (mut beats, mut afib, mut late) = (Vec::new(), Vec::new(), 0.0f64);
+        let (mut beats, mut afib, mut late, mut lates) = (Vec::new(), Vec::new(), 0.0f64, Vec::new());
         // 60 s, 30 s without the wave, 30 s more
         for sec in 0..120 {
             if !(60..90).contains(&sec) {
@@ -665,6 +686,7 @@ mod tests {
                 match tid {
                     60001 => {
                         late = late.max(t0 + sec as f64 + 1.0 - dt);
+                        lates.push(t0 + sec as f64 + 1.0 - dt);
                         beats.push(dt - t0);
                     }
                     60002 => assert!((40.0..=220.0).contains(&v), "width {v}"),
@@ -682,10 +704,41 @@ mod tests {
         assert!(beats.windows(2).all(|w| w[1] - w[0] > 0.3), "a beat twice");
         assert!(beats.iter().all(|b| *b < 60.0 || *b >= 90.0), "a beat where there was no wave");
         assert!(beats.windows(2).all(|w| w[1] > w[0]), "beats out of order");
-        // 1 s lag, the 4-s window's end, and the detector's 1.5 s lookahead and 1 s step
-        assert!(late < 6.0, "a beat came {late} s after it happened");
+        // 1 s lag, the 4-s window's end, and the detector's 1.5 s lookahead and 1 s step;
+        // the last beats before the wave went away wait 10 s more for it (BedStream::ready)
+        assert!(late < 15.0, "a beat came {late} s after it happened");
+        let usual = beats.iter().zip(&lates).filter(|(b, _)| **b < 55.0).map(|(_, l)| *l).fold(0.0, f64::max);
+        assert!(usual < 6.0, "a beat came {usual} s after it happened");
         // a regular rhythm: decisions every 5 s, none says AFib
         assert!(afib.len() >= 10 && afib.iter().all(|a| a.1 == 0.0), "{:?}", afib);
         assert_eq!(bed.messages(), [("ecg_qrs_detector", "Done")]);
+    }
+
+    /// The ECG comes 2 s after the bed's other tracks, as a monitor's waves do: the detector
+    /// goes on from call to call all the same (it decides AFib, which it cannot when it
+    /// starts again every second) and gives every beat once.
+    #[test]
+    fn a_wave_that_comes_late() {
+        let t0 = 1_800_000_000.0;
+        let mut bed = BedStream::new(&["ecg_qrs_detector"], Config::default()).unwrap();
+        let mut frame = Vec::new();
+        Trk { tid: 2, rec_type: vital::TYPE_WAV, fmt: 1, name: "ECG_II".into(), srate: 250.0, gain: 1.0, ..Default::default() }.encode_into(&mut frame);
+        let (mut beats, mut afib) = (Vec::new(), 0);
+        for sec in 0..60 {
+            if sec >= 2 {
+                ecg_rec(&mut frame, 2, t0 + (sec - 2) as f64, 250);
+            }
+            vital::put_rec(&mut frame, t0 + sec as f64, 9, &72f32.to_le_bytes());
+            for (dt, tid, _) in decode(&bed.push(&frame).unwrap()).1 {
+                match tid {
+                    60001 => beats.push(dt - t0),
+                    60003 => afib += 1,
+                    _ => {}
+                }
+            }
+            frame.clear();
+        }
+        assert!(afib >= 8, "{afib} AFib decisions: the detector started again and again");
+        assert!(beats.len() >= 60 && beats.windows(2).all(|w| w[1] - w[0] > 0.7 && w[1] - w[0] < 1.0), "{:?}", beats);
     }
 }
