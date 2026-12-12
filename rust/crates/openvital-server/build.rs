@@ -1,5 +1,6 @@
 //! Versions for the worker's HELLO: openvital (the Python package's version and the git
-//! commit) and openecg-core (from Cargo.lock).
+//! commit) and openecg-core (from Cargo.lock). Where the source has no .git (an archive, a
+//! release build), OPENVITAL_GIT_REV gives the commit.
 use std::path::Path;
 
 fn main() {
@@ -26,8 +27,11 @@ fn main() {
         .ok()
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("version = ").map(|v| v.trim_matches('"').to_string())))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    println!("cargo:rerun-if-env-changed=OPENVITAL_GIT_REV");
     let git = root.join(".git");
-    if git.join("HEAD").exists() {
+    if let Some(rev) = std::env::var("OPENVITAL_GIT_REV").ok().map(|r| r.trim().chars().take(7).collect::<String>()).filter(|r| !r.is_empty()) {
+        openvital = format!("{openvital}+{rev}");
+    } else if git.join("HEAD").exists() {
         println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
         if let Ok(head) = std::fs::read_to_string(git.join("HEAD")) {
             if let Some(r) = head.trim().strip_prefix("ref: ") {

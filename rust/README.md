@@ -41,6 +41,9 @@ implementations by `parity/dump_cfgs.py` - rerun that after changing a cfg there
     CARGO_TARGET_DIR=~/data/openvital-rs-target cargo build --release   # keep target/ off /mnt/tank
     ~/data/openvital-rs-target/release/openvital 3000 0.0.0.0
 
+The worker's HELLO names the build: `openvital` is the package version and the git commit.
+A build from a source without `.git` (an archive) takes the commit from `OPENVITAL_GIT_REV`.
+
 ## The Python package
 
 `pip install openvital` installs the same core as `openvital._core`. A built-in filter
