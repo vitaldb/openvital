@@ -673,6 +673,7 @@ mod tests {
         let mut frame = Vec::new();
         Trk { tid: 2, rec_type: vital::TYPE_WAV, fmt: 1, name: "ECG_II".into(), srate: 250.0, gain: 1.0, ..Default::default() }.encode_into(&mut frame);
         let (mut beats, mut afib, mut late, mut lates) = (Vec::new(), Vec::new(), 0.0f64, Vec::new());
+        let (mut sqis, mut arts): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
         // 60 s, 30 s without the wave, 30 s more
         for sec in 0..120 {
             if !(60..90).contains(&sec) {
@@ -690,7 +691,12 @@ mod tests {
                         beats.push(dt - t0);
                     }
                     60002 => assert!((40.0..=220.0).contains(&v), "width {v}"),
-                    _ => afib.push((dt - t0, v)),
+                    60003 => afib.push((dt - t0, v)),
+                    // a clean ECG: good quality, no artifact (the first beats after a start
+                    // have nothing to compare with yet)
+                    60004 => sqis.push(v),
+                    60005 => arts.push(v),
+                    _ => {}
                 }
             }
         }
@@ -711,6 +717,9 @@ mod tests {
         assert!(usual < 6.0, "a beat came {usual} s after it happened");
         // a regular rhythm: decisions every 5 s, none says AFib
         assert!(afib.len() >= 10 && afib.iter().all(|a| a.1 == 0.0), "{:?}", afib);
+        assert_eq!((sqis.len(), arts.len()), (beats.len(), beats.len()));
+        assert!(sqis.iter().filter(|q| **q >= 0.67).count() >= beats.len() - 4, "SQI {:?}", sqis);
+        assert!(arts.iter().filter(|a| **a == 1.0).count() <= 4, "ARTIFACT {:?}", arts);
         assert_eq!(bed.messages(), [("ecg_qrs_detector", "Done")]);
     }
 

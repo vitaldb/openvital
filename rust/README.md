@@ -196,6 +196,7 @@ filters' state. vrnserver runs a bed's `[FILT/...]` filters this way.
 `ecg_qrs_detector` is the one filter built for a stream: it is called every second with the
 last 4 s (interval 4 s, overlap 3 s) and keeps openecg's streaming detector
 (`openecg_core::QrsStream`) between calls, so a beat comes out once, 2 to 4 s after it
-happened, under every host (Vital Recorder, the server, the Python package, a BedStream).
+happened, with openecg's quality marks (SQI; ARTIFACT when its shape matches no recent or
+remembered beat or the baseline jumps across it), under every host (Vital Recorder, the server, the Python package, a BedStream).
 It has no separate Python implementation; what it finds is measured in the openecg
 repository (MIT-BIH, NSTDB).

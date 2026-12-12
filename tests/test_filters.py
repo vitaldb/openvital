@@ -167,7 +167,8 @@ def test_hrv_beat_at_the_edge_does_not_fail():
 
 def test_qrs_detector_without_beats():
     r = run('ecg_qrs_detector', {'ECG': {'srate': 250, 'vals': [None] * 5000 + synth_ecg(lambda t: 800.0, dur=20)['vals']}})
-    assert len(r) == 3 and len(r[0]) == len(r[1]) > 10
+    # RPEAK, QRSW, AFIB, SQI, ARTIFACT: quality marks for every beat
+    assert len(r) == 5 and len(r[0]) == len(r[1]) == len(r[4]) > 10
     r = run('ecg_qrs_detector', {'ECG': {'srate': 250, 'vals': [None] * 5000}})  # used to fail
     assert r is not None and r[0] == [] and r[1] == []
 

@@ -7,10 +7,18 @@
 //! once, 2 to 4 s after it happened. Whether a call continues the one before is seen from
 //! the overlap: its samples are those the call before ended with. If not (the first call, a
 //! break, another sample rate) the detector starts again on the whole window.
+//!
+//! Each beat carries openecg's quality marks: SQI (0 to 1; below `SQI_THRESHOLD` = 0.67
+//! the beat is likely noise) and ARTIFACT (1 when its shape matches no other beat of the
+//! last 10 s nor of the 256 remembered ones, or the baseline jumps across it). Beats are
+//! given whatever their marks; leaving them out is the reader's choice. An AFib window
+//! with an artifact beat is not decided: one false beat makes the RR intervals irregular.
 
 use crate::dsp::Res;
 use crate::out::*;
 use openecg_core::{afib_from_beats, QrsStream, StreamParams};
+
+/// Output tracks: RPEAK, QRSW, AFIB, SQI, ARTIFACT.
 use std::collections::VecDeque;
 
 /// The AFib rules look at the beats of the last 10 s, every 5 s.
@@ -23,18 +31,18 @@ pub struct State {
     fs: f64,
     /// the last `overlap` seconds of the window before
     tail: Vec<f64>,
-    /// (R peak, width) not older than an AFib window, by the detector's sample count
-    beats: VecDeque<(u64, f64)>,
+    /// (R peak, width, artifact) not older than an AFib window, by the detector's sample count
+    beats: VecDeque<(u64, f64, bool)>,
     /// the sample where the next AFib window ends
     afib_end: u64,
 }
 
 pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
     let n = vals.len();
-    let (mut rpeak, mut qrsw, mut afib): (Trk, Trk, Trk) = (vec![], vec![], vec![]);
+    let (mut rpeak, mut qrsw, mut afib, mut sqi, mut art): (Trk, Trk, Trk, Trk, Trk) = (vec![], vec![], vec![], vec![], vec![]);
     if n == 0 {
         *st = State::default(); // no wave: what comes next is a new start
-        return Ok(Out::Tracks(vec![rpeak, qrsw, afib]));
+        return Ok(Out::Tracks(vec![rpeak, qrsw, afib, sqi, art]));
     }
     let p = StreamParams::default();
     let ov = ((overlap * srate).round().max(0.0) as usize).min(n);
@@ -53,7 +61,7 @@ pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
     // `lookahead` before their end, which is `overlap - lookahead` here.
     let from = if goes_on || first { 0 } else { ov as i64 - (p.lookahead_s * srate).round() as i64 };
     for b in beats {
-        st.beats.push_back((b.index, b.width_ms));
+        st.beats.push_back((b.index, b.width_ms, b.is_artifact()));
         let i = b.index as i64 - base;
         if i < from.max(0) || i >= n as i64 {
             continue;
@@ -61,6 +69,10 @@ pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
         let dt = i as f64 / srate;
         rpeak.push((N::F(dt), N::I(1)));
         qrsw.push((N::F(dt), N::F(b.width_ms)));
+        if b.sqi.is_finite() {
+            sqi.push((N::F(dt), N::F(b.sqi)));
+        }
+        art.push((N::F(dt), N::I(b.is_artifact() as i64)));
     }
     // An AFib window is judged when its beats are final (lookahead and step of the detector,
     // 3 s to be sure) and is given at its end, which lies in this window.
@@ -70,13 +82,15 @@ pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
         while st.beats.front().is_some_and(|b| b.0 < lo) {
             st.beats.pop_front();
         }
-        let (idx, wid): (Vec<u64>, Vec<f64>) = st.beats.iter().filter(|b| b.0 < st.afib_end).copied().unzip();
+        let inwin: Vec<(u64, f64, bool)> = st.beats.iter().filter(|b| b.0 < st.afib_end).copied().collect();
+        let clean = !inwin.iter().any(|b| b.2);
+        let (idx, wid): (Vec<u64>, Vec<f64>) = inwin.iter().map(|b| (b.0, b.1)).unzip();
         let i = st.afib_end as i64 - base;
-        if let (Ok(a), true) = (afib_from_beats(&idx, &wid, srate), i >= 0 && i <= n as i64) {
+        if let (Ok(a), true) = (afib_from_beats(&idx, &wid, srate), clean && i >= 0 && i <= n as i64) {
             afib.push((N::F(i as f64 / srate), N::I(a.is_afib as i64)));
         }
         st.afib_end += hop;
     }
     st.tail = vals[n - ov..].to_vec();
-    Ok(Out::Tracks(vec![rpeak, qrsw, afib]))
+    Ok(Out::Tracks(vec![rpeak, qrsw, afib, sqi, art]))
 }
