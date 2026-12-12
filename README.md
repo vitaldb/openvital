@@ -12,6 +12,13 @@ QRS detection delegates to [`openecg`](https://pypi.org/project/openecg/) (gradi
 pip install openvital
 ```
 
+The built-in filters are compiled (Rust) and come inside the wheel, models included:
+no scipy, torch or tensorflow is needed. Wheels exist per platform for every Python >= 3.8;
+installing from source needs a Rust toolchain.
+
+To run the filter server without Python at all, use the standalone `openvital`
+binary (see [rust/README.md](rust/README.md)): the same filters, the same protocol.
+
 ## Migrating from pyvital
 
 The package and module name changed from `pyvital` to `openvital`; the API is otherwise unchanged.
@@ -49,7 +56,9 @@ resampled = openvital.resample_hz(data, srate_from=500, srate_to=100)
 
 ## Filters
 
-Each filter module implements a `run(inp, opt, cfg)` function and a `cfg` dict describing its inputs, outputs, and parameters.
+Each filter module has a `run(inp, opt, cfg)` function and a `cfg` dict describing its inputs, outputs, and parameters.
+The built-in filters below run in the Rust core (`openvital._core`); their modules in
+`openvital/filters` only bind `cfg` and `run` to it.
 
 | Module | Description |
 |--------|-------------|
@@ -71,13 +80,41 @@ Each filter module implements a `run(inp, opt, cfg)` function and a `cfg` dict d
 | `resp_compliance` | Respiratory compliance |
 | `sv_dlapco` | Stroke volume estimation (DLAPCO) |
 
+### Writing a filter
+
+You can still write a filter in Python. It is one Python file in a filter folder (`python -m openvital FOLDER`) with a `cfg` dict and a `run(inp, opt, cfg)`
+function that returns one track per entry of `cfg['outputs']`, in that order
+(`[{'dt': seconds, 'val': value}, ...]` for a numeric track, or `None` for "nothing this time").
+
+One server computes a filter for many beds. A value that must survive from one call to the
+next (a smoothed result, a running histogram, drug amounts) therefore belongs in
+`cfg['state']`, a dict the server keeps per caller (`invokeid`), not in a module global,
+which every bed would share:
+
+```python
+def run(inp, opt, cfg):
+    st = cfg.setdefault('state', {})
+    last = st.get('last', 0)
+    ...
+    st['last'] = value
+```
+
+The server drops records whose value is NaN or infinite and converts numpy numbers, so a
+filter can return what numpy gave it (`openvital.clean_result`).
+
 ## Filter Server
 
-openvital includes a built-in HTTP server that exposes filters as REST endpoints:
+The server for production use is the standalone binary `openvital` (`openvital.exe` on Windows)
+([rust/README.md](rust/README.md)): one file, no Python, per-bed filter state, many beds in parallel.
+
+The Python package keeps its own server for existing setups and for filters written in Python:
 
 ```bash
 python -m openvital [filter_folder] [port]
 ```
+
+Both speak the same protocol, and `openvital --python URL` passes filters it does
+not have (yours) on to a Python server. The FHIR API below is served by the Python server only.
 
 ### Legacy JSON API
 

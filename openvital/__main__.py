@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote
 
+from openvital import StateStore, clean_result
 from openvital.fhir_adapter import (
     params_to_filter_input,
     result_to_bundle,
@@ -44,17 +45,10 @@ default_cfgs = {}  # Default settings and data for each module
 mods = {}  # Loaded modules
 mod_cfgs = []  # Filter list metadata (returned to clients on GET /)
 
-# Filter modules whose extras (deps not in the base install) gate them.
-# Keep this in sync with [project.optional-dependencies] in pyproject.toml
-# so the install hint we print on ImportError is correct.
-_FILTER_EXTRAS = {
-    'abp_hpi':                  'ml-torch',     # torch (HpiModel)
-    'ecg_beat_noise_detector':  'ml-torch',     # torch (UniMSNet.pth)
-    'sv_dlapco':                'ml-torch',     # torch
-    'ecg_classifier':           'ml-tf',        # tensorflow + keras
-    'abp_ppv':                  'signal',       # scipy.signal/interpolate
-    'pleth_spi':                'signal',       # scipy.stats
-}
+# Filters whose import needs an optional extra of the package: {modname: extra}.
+# The built-in filters run in the Rust core (openvital._core) and need none, so this
+# is empty. A filter that fails to import is skipped and the reason printed.
+_FILTER_EXTRAS = {}
 
 # load filters
 for root, dirs, files in os.walk(filter_folder):
@@ -146,12 +140,18 @@ for root, dirs, files in os.walk(filter_folder):
 
 # stdlib http.server is a zero-deps replacement for the old sanic-based
 # server. The wire protocol (gzip JSON in / out) is unchanged so existing
-# clients (Vital Recorder etc.) need no changes. The handler is stateless —
-# every POST starts from a fresh deepcopy of default_cfgs[modname], so the
-# server is safe under concurrency (Lambda containers, multiple workers)
-# and free of the previous unbounded `cfgs[invokeid]` leak. Filters that
-# need cross-chunk continuity (only pleth_pvi mutates cfg in-place) must
-# rely on a window long enough to converge within a single call.
+# clients (Vital Recorder, Vital Server etc.) need no changes. Every POST
+# starts from a fresh deepcopy of default_cfgs[modname].
+#
+# One server serves many beds, so what a filter carries from one call to the
+# next (smoothing of PPV, drug amounts of the PK model, ...) is kept per
+# (filter, invokeid) and handed to the filter as cfg['state']. The store is
+# bounded (least recently used callers are dropped), unlike the old
+# `cfgs[invokeid]` dict. On Lambda each container has its own store, so
+# there the state is only as durable as the container.
+states = StateStore(4096)
+
+
 class FilterHandler(BaseHTTPRequestHandler):
     # silence default access log (was access_log=False in sanic)
     def log_message(self, fmt, *args):
@@ -229,10 +229,11 @@ class FilterHandler(BaseHTTPRequestHandler):
             cfg['interval'] = posts['interval']
             cfg['overlap'] = posts['overlap']
             cfg['invokeid'] = invokeid
+            cfg['state'] = states.get((m_modname, str(invokeid)))
 
             opt = posts.get('options', [])
-            ret = o.run(inp, opt, cfg)
-            body = gzip.compress(json.dumps(ret).encode('utf-8'))
+            ret = clean_result(o.run(inp, opt, cfg))
+            body = gzip.compress(json.dumps(ret, allow_nan=False).encode('utf-8'))
             self._send(200, body)
         except Exception as e:
             print(f'filter {m_modname!r} run error: {e}')
@@ -291,7 +292,9 @@ class FilterHandler(BaseHTTPRequestHandler):
 
             inp, opt, cfg, ctx = params_to_filter_input(
                 params, defaults, input_names)
-            result = o.run(inp, opt, cfg)
+            if cfg.get('invokeid'):
+                cfg['state'] = states.get((modname, str(cfg['invokeid'])))
+            result = clean_result(o.run(inp, opt, cfg))
             bundle = result_to_bundle(result, output_metas, ctx)
             self._send_fhir(200, bundle,
                             accept_encoding=self.headers.get('Accept-Encoding', ''))

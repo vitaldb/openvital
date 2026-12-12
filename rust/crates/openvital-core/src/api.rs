@@ -1,0 +1,224 @@
+//! Request -> filter -> response text. One entry point for the HTTP server (and later the
+//! Python binding): `invoke(modname, session, posts)` takes the parsed request body and
+//! returns the JSON text the Python server would send.
+
+use crate::dsp::Res;
+use crate::filters::*;
+use crate::out::*;
+use serde_json::Value;
+
+/// Filter list for `GET /`, generated from the Python modules' `cfg`
+/// (`parity/dump_cfgs.py`), so both servers describe a filter identically.
+pub const FILTER_LIST: &str = include_str!("../filters.json");
+
+/// What one bed's filter instance carries from call to call.
+pub enum Session {
+    Stateless,
+    AbpPpv(abp_ppv::State),
+    PlethPvi(pleth_pvi::State),
+    PlethDpop(pleth_dpop::State),
+    PlethSpi(pleth_spi::State),
+    Pkpd(pkpd_3comp::State),
+}
+
+/// A fresh session for the filter, or None when the filter is not ported.
+pub fn new_session(modname: &str) -> Option<Session> {
+    Some(match modname {
+        "abp_ppv" => Session::AbpPpv(Default::default()),
+        "pleth_pvi" => Session::PlethPvi(Default::default()),
+        "pleth_dpop" => Session::PlethDpop(Default::default()),
+        "pleth_spi" => Session::PlethSpi(Default::default()),
+        "pkpd_3comp" => Session::Pkpd(Default::default()),
+        "pleth_ptt" | "ecg_hrv" | "ecg_qrs_detector" | "eeg_fft" | "resp_compliance" | "nirs_cox" | "abp_hpi"
+        | "sv_dlapco" | "ecg_classifier" | "ecg_beat_noise_detector" | "ecg_annotator" | "ecg_mtwa" => Session::Stateless,
+        _ => return None,
+    })
+}
+
+pub fn is_stateful(modname: &str) -> bool {
+    !matches!(new_session(modname), Some(Session::Stateless) | None)
+}
+
+/// A wave track `{srate, vals}` -> (samples with NaN for null, srate); None without srate.
+fn wave(trk: &Value) -> Res<Option<(Vec<f64>, f64)>> {
+    let Some(srate) = trk.get("srate") else { return Ok(None) };
+    let srate = srate.as_f64().ok_or("srate is not a number")?;
+    let vals = trk.get("vals").and_then(Value::as_array).ok_or("'vals'")?;
+    Ok(Some((vals.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect(), srate)))
+}
+
+/// The k-th input track in request order.
+fn nth(inputs: &Value, k: usize) -> Res<&Value> {
+    inputs.as_object().and_then(|m| m.values().nth(k)).ok_or_else(|| "list index out of range".to_string())
+}
+
+fn named<'a>(inputs: &'a Value, name: &str) -> Res<&'a Value> {
+    inputs.get(name).ok_or_else(|| format!("'{name}'"))
+}
+
+/// A numeric track `[{dt, val}, ...]`.
+fn nums(trk: &Value) -> Res<Vec<(f64, f64)>> {
+    trk.as_array()
+        .ok_or("numeric track is not a list")?
+        .iter()
+        .map(|e| match (e.get("dt").and_then(Value::as_f64), e.get("val").and_then(Value::as_f64)) {
+            (Some(dt), Some(val)) => Ok((dt, val)),
+            _ => Err("numeric sample without a number in dt / val".to_string()),
+        })
+        .collect()
+}
+
+/// Python's int() of an option value.
+fn py_int(v: &Value, what: &str) -> Res<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().map(f64::trunc).ok_or_else(|| format!("{what} is not a number")),
+        Value::String(s) => s.trim().parse::<i64>().map(|i| i as f64).map_err(|_| format!("invalid literal for int(): '{s}'")),
+        Value::Bool(b) => Ok(*b as i64 as f64),
+        _ => Err(format!("{what} is not a number")),
+    }
+}
+
+/// Age, sex, weight and height of `sv_dlapco`: the defaults unless all four are given.
+fn demog(opt: Option<&Value>) -> Res<sv_dlapco::Demog> {
+    let Some(o) = opt.and_then(Value::as_object) else { return Ok(Default::default()) };
+    let (Some(age), Some(sex), Some(wt), Some(ht)) = (o.get("age"), o.get("sex"), o.get("weight"), o.get("height")) else {
+        return Ok(Default::default());
+    };
+    let sex = match sex {
+        Value::String(s) if s == "M" => 1.0,
+        Value::String(s) if s == "F" => 0.0,
+        Value::String(s) => return Err(format!("opt_sex must be \"M\" or \"F\". current value: {s}")),
+        v => {
+            let x = py_int(v, "sex")?;
+            if x != 0.0 && x != 1.0 {
+                return Err(format!("opt_sex must be 1 or 0 current value: {x}"));
+            }
+            x
+        }
+    };
+    Ok(sv_dlapco::Demog { age: py_int(age, "age")?, sex, wt: py_int(wt, "weight")?, ht: py_int(ht, "height")? })
+}
+
+pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String> {
+    let inputs = posts.get("inputs").ok_or("'inputs'")?;
+    let interval_v = posts.get("interval").ok_or("'interval'")?;
+    let overlap_v = posts.get("overlap").ok_or("'overlap'")?;
+    let interval = N::Raw(interval_v.to_string());
+    let num = |v: &Value, what: &str| v.as_f64().ok_or_else(|| format!("{what} is not a number"));
+    let int = |v: &Value, what: &str| v.as_i64().ok_or_else(|| format!("{what} is not an integer"));
+
+    macro_rules! first_wave {
+        () => {
+            match wave(nth(inputs, 0)?)? {
+                Some(w) => w,
+                None => return Ok(Out::Null.dumps()),
+            }
+        };
+    }
+
+    let out = match (modname, session) {
+        ("abp_ppv", Session::AbpPpv(st)) => {
+            let (vals, srate) = first_wave!();
+            match abp_ppv::run(&vals, srate, st)? {
+                None => Out::Null,
+                Some(o) => Out::Tracks(vec![Out::one(&interval, o.ppv), Out::one(&interval, o.spv), Out::one(&interval, o.rr)]),
+            }
+        }
+        ("pleth_pvi", Session::PlethPvi(st)) => {
+            let (vals, srate) = first_wave!();
+            pleth_pvi::run(&vals, srate, &interval, st)?
+        }
+        ("pleth_dpop", Session::PlethDpop(st)) => {
+            let (vals, srate) = first_wave!();
+            pleth_dpop::run(&vals, srate, &interval, st)?
+        }
+        ("pleth_spi", Session::PlethSpi(st)) => {
+            let (vals, srate) = first_wave!();
+            pleth_spi::run(&vals, srate, st)?
+        }
+        ("pleth_ptt", _) => {
+            let (Some((ecg, es)), Some((pleth, ps))) = (wave(nth(inputs, 0)?)?, wave(nth(inputs, 1)?)?) else {
+                return Ok(Out::Null.dumps());
+            };
+            pleth_ptt::run(&ecg, es, &pleth, ps, num(interval_v, "interval")?, num(overlap_v, "overlap")?)?
+        }
+        ("ecg_hrv", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_hrv::run(&vals, srate, &interval, num(overlap_v, "overlap")?)?
+        }
+        ("ecg_qrs_detector", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_qrs_detector::run(&vals, srate)?
+        }
+        ("eeg_fft", _) => {
+            let (vals, srate) = first_wave!();
+            eeg_fft::run(&vals, srate, &interval)?
+        }
+        ("pkpd_3comp", Session::Pkpd(st)) => {
+            let conc = nums(named(inputs, "PUMP1_CONC")?)?;
+            if !conc.iter().any(|c| c.1 > 0.0) {
+                return Ok(Out::Null.dumps());
+            }
+            let opt = posts.get("options").ok_or("'options'")?;
+            let field = |k: &str| opt.get(k).ok_or_else(|| format!("'{k}'"));
+            let text = |k: &str| field(k).map(|v| v.as_str().unwrap_or("").to_string());
+            let options = pkpd_3comp::Options {
+                model: text("model")?,
+                age: num(field("age")?, "age")?,
+                sex: text("sex")?,
+                wt: num(field("wt")?, "wt")?,
+                ht: num(field("ht")?, "ht")?,
+            };
+            let n = usize::try_from(int(interval_v, "interval")?).unwrap_or(0);
+            pkpd_3comp::run(&nums(named(inputs, "PUMP1_VOL")?)?, &conc, n, &options, st)?
+        }
+        ("resp_compliance", _) => {
+            // volume, flow, pressure: by the names VOL / AWF / AWP, else in request order
+            let obj = inputs.as_object().ok_or("inputs is not an object")?;
+            let trks: Vec<&Value> = if ["VOL", "AWF", "AWP"].iter().all(|k| obj.contains_key(*k)) {
+                vec![&obj["VOL"], &obj["AWF"], &obj["AWP"]]
+            } else if obj.len() >= 3 {
+                obj.values().take(3).collect()
+            } else {
+                return Ok(Out::Null.dumps());
+            };
+            let (Some((v, vs)), Some((f, fs)), Some((p, ps))) = (wave(trks[0])?, wave(trks[1])?, wave(trks[2])?) else {
+                return Ok(Out::Null.dumps());
+            };
+            if vs != ps || vs != fs {
+                return Ok(Out::Null.dumps());
+            }
+            resp_compliance::run(&v, &f, &p)?
+        }
+        ("nirs_cox", _) => {
+            let dt_last = int(interval_v, "interval")?;
+            nirs_cox::run(&nums(named(inputs, "ART1_MBP")?)?, &nums(named(inputs, "SCO2_R")?)?, dt_last, &interval)?
+        }
+        ("abp_hpi", _) => {
+            let (vals, srate) = first_wave!();
+            abp_hpi::run(&vals, srate, &interval)?
+        }
+        ("sv_dlapco", _) => {
+            let (vals, srate) = first_wave!();
+            sv_dlapco::run(&vals, srate, &interval, &demog(posts.get("options"))?)?
+        }
+        ("ecg_classifier", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_classifier::run(&vals, srate)?
+        }
+        ("ecg_beat_noise_detector", _) => match wave(nth(inputs, 0)?)? {
+            Some((vals, srate)) => ecg_beat_noise_detector::run(&vals, srate)?,
+            None => Out::Tracks(vec![vec![]]),
+        },
+        ("ecg_annotator", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_annotator::run(&vals, srate)?
+        }
+        ("ecg_mtwa", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_mtwa::run(&vals, srate, num(overlap_v, "overlap")?)?
+        }
+        _ => return Err(format!("filter '{modname}' and its session do not match")),
+    };
+    Ok(out.dumps())
+}

@@ -126,12 +126,12 @@ When a PR changes anything in `openvital/`:
 
 ## Cold-start behavior
 
-Base image (numpy + scipy + openecg + openvital) imports in 1–2s. ML
-extras (`tensorflow`, `torch`) push that to 8–15s and are not part of the
-default container. If the ML filters need to run on Lambda too, build a
-separate image with `pip install openvital[ml-tf,ml-torch,signal]` and
-mount it under a different Lambda function (or use Provisioned
-Concurrency for the latency-sensitive case).
+Base image (numpy + openecg + openvital) imports in 1–2s. Since the
+built-in filters moved to the Rust core (`openvital._core`), the ML
+filters (`abp_hpi`, `sv_dlapco`, `ecg_classifier`,
+`ecg_beat_noise_detector`) are part of the same image: they need neither
+`tensorflow` nor `torch`, and the extras `ml-tf` / `ml-torch` / `signal`
+are empty.
 
 ## Resources
 

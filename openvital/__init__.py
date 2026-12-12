@@ -1,6 +1,7 @@
 import math
+from collections import OrderedDict
 import numpy as np
-from openecg.dsp import butter, filtfilt
+from openecg.dsp import butter, filtfilt, lfilter
 
 
 def _argrelmax(a, order=1):
@@ -23,6 +24,79 @@ def _uniform_filter1d(x, N):
     if N <= 1:
         return np.asarray(x, dtype=np.float64)
     return np.convolve(x, np.ones(int(N)) / float(N), mode="same")
+
+
+class StateStore:
+    """Per-caller state for filters that carry values from one call to the next.
+
+    A filter server serves many beds with one process, so a filter must not keep such
+    values in module globals (they would be shared by every bed). The host gives each
+    caller its own dict as ``cfg['state']`` and the filter reads and writes that:
+
+        st = cfg.setdefault('state', {})
+        last = st.get('last', 0)
+
+    ``setdefault`` keeps the filter working under a host that does not provide a state
+    (e.g. vitaldb's run_filter, which passes the same cfg on every call).
+    The store keeps the most recently used `maxsize` callers."""
+
+    def __init__(self, maxsize=4096):
+        self.maxsize = maxsize
+        self._d = OrderedDict()
+
+    def get(self, key):
+        st = self._d.get(key)
+        if st is None:
+            st = self._d[key] = {}
+            while len(self._d) > self.maxsize:
+                self._d.popitem(last=False)
+        else:
+            self._d.move_to_end(key)
+        return st
+
+    def __len__(self):
+        return len(self._d)
+
+
+def clean_result(ret):
+    """Make a filter result safe to send as JSON.
+
+    - numpy scalars and arrays become Python numbers and lists
+      (json.dumps cannot write numpy integers at all),
+    - a numeric record ``{'dt':, 'val':}`` whose value or time is NaN or infinite is dropped:
+      "no value" is the absence of a record (NaN is also not valid JSON),
+    - NaN or infinite samples of a wave become null."""
+    def num(v):
+        if isinstance(v, np.generic):
+            v = v.item()
+        return v
+
+    def bad(v):
+        return isinstance(v, float) and not math.isfinite(v)
+
+    def track(t):
+        if isinstance(t, np.ndarray):
+            t = t.tolist()
+        if isinstance(t, dict):  # wave: {'srate':, 'vals': [...]}
+            t = {k: num(v) for k, v in t.items()}
+            if 'vals' in t and t['vals'] is not None:
+                vals = t['vals'].tolist() if isinstance(t['vals'], np.ndarray) else [num(v) for v in t['vals']]
+                t['vals'] = [None if bad(v) else v for v in vals]
+            return t
+        if isinstance(t, (list, tuple)):
+            out = []
+            for rec in t:
+                if isinstance(rec, dict):
+                    rec = {k: num(v) for k, v in rec.items()}
+                    if bad(rec.get('val')) or bad(rec.get('dt')):
+                        continue
+                out.append(rec)
+            return out
+        return num(t)
+
+    if ret is None:
+        return None
+    return [track(t) for t in ret]
 
 
 def corr(a, b):
@@ -95,12 +169,62 @@ def _detect_maxima(data, tr=None):
         return np.array(ret)
 
 
+def _band_sos(order, lo, hi):
+    """Butterworth band-pass as second-order sections ([b0, b1, b2, 1, a1, a2] rows).
+    lo, hi: band edges as a fraction of the Nyquist frequency."""
+    wl, wh = 2 * np.tan(np.pi * lo / 2), 2 * np.tan(np.pi * hi / 2)
+    wo, bw = np.sqrt(wl * wh), wh - wl
+    k = np.arange(1, order + 1)
+    d = np.exp(1j * np.pi * (2 * k - 1 + order) / (2 * order)) * bw / 2
+    disc = np.sqrt(d * d - wo * wo)
+    p = np.stack([d + disc, d - disc], 1).ravel()
+    gain = bw ** order * np.real(2.0 ** order / np.prod(2 - p))
+    pd = (2 + p) / (2 - p)
+    tol = 1e-12 * np.maximum(np.abs(pd), 1)
+    cplx = pd[pd.imag > tol]
+    real = np.sort(pd[np.abs(pd.imag) <= tol].real)
+    secs = [(-2 * q.real, abs(q) ** 2) for q in cplx] + [(-(a + b), a * b) for a, b in zip(real[::2], real[1::2])]
+    secs.sort(key=lambda s: s[1])
+    return np.array([[gain if i == 0 else 1, 0, -(gain if i == 0 else 1), 1, a1, a2] for i, (a1, a2) in enumerate(secs)])
+
+
+def _sosfiltfilt(sos, x):
+    """Zero-phase filtering with second-order sections (as scipy.signal.sosfiltfilt:
+    odd padding, each section started at its steady state)."""
+    x = np.asarray(x, dtype=np.float64)
+    n = x.size
+    if n == 0:
+        raise ValueError('band_pass: empty input')
+    padlen = min(3 * (2 * len(sos) + 1), n - 1)
+    if padlen > 0:
+        x = np.concatenate([2 * x[0] - x[padlen:0:-1], x, 2 * x[-1] - x[-2:-padlen - 2:-1]])
+    zis = []
+    scale = 1.0
+    for b0, b1, b2, _, a1, a2 in sos:
+        # steady state of the section for a unit step, in closed form:
+        # a constant input gives exactly the constant output (0 for a band-pass)
+        g = (b0 + b1 + b2) / (1 + a1 + a2)
+        zis.append(scale * np.array([b1 + b2 - (a1 + a2) * g, b2 - a2 * g]))
+        scale *= g
+    for _ in range(2):
+        x0 = x[0]
+        for sec, zi in zip(sos, zis):
+            x, _ = lfilter(sec[:3], sec[3:], x, zi=zi * x0)
+        x = x[::-1]
+    return x[padlen:padlen + n] if padlen > 0 else x
+
+
 def band_pass(data, srate, fl, fh, order=5):
+    """Zero-phase Butterworth band-pass.
+
+    Filters with second-order sections. Until 0.4.0 this used the (b, a) polynomial form,
+    which is numerically unstable for a narrow or low band at a high sampling rate
+    (e.g. 0.25-8 Hz at 100 Hz, 0.5-15 Hz at 500 Hz: poles outside the unit circle), and
+    the output grew without bound along the signal."""
     if fl > fh:
-        return band_pass(data, srate, fh, fl)
+        return band_pass(data, srate, fh, fl, order)
     nyq = 0.5 * srate
-    b, a = butter(order, [fl / nyq, fh / nyq], btype='band')
-    return filtfilt(b, a, data)
+    return _sosfiltfilt(_band_sos(order, fl / nyq, fh / nyq), data)
 
 
 def find_nearest(a, value):
@@ -142,7 +266,11 @@ def detect_qrs(data, srate, return_widths=False):
     """
     from openecg import detect_qrs as _openecg_detect_qrs
     if return_widths:
-        peaks, widths_ms = _openecg_detect_qrs(data, srate, return_widths=True)
+        res = _openecg_detect_qrs(data, srate, return_widths=True)
+        if not isinstance(res, tuple):
+            # openecg returns a bare (empty) array when it finds no QRS region
+            return np.asarray(res).tolist(), []
+        peaks, widths_ms = res
         return peaks.tolist(), widths_ms.tolist()
     return _openecg_detect_qrs(data, srate).tolist()
 
@@ -426,12 +554,7 @@ def detect_peaks(data, srate):
         i += 1
 
     # remove dupilcates
-    i = 0
-    for i in range(0,  len(pc) - 1):
-        if pc[i] == pc[i+1]:
-            pc.pop(i)
-            i -= 1
-        i += 1
+    pc = [v for i, v in enumerate(pc) if i == 0 or v != pc[i-1]]
 
     # find nearest peak in real data
     # We downsample x to srate to get maxidxs. ex) 1000 Hz -> 100 Hz

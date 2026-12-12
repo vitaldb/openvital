@@ -1,0 +1,187 @@
+# openvital in Rust (stage 3: every filter)
+
+A filter server for many beds, speaking the wire protocol of `python -m openvital`
+(`GET /`, `POST /<modname>` with gzip JSON in and out).
+
+- `crates/openvital-core` - signal helpers (`dsp.rs`), QRS detection and the AFib rule
+  (`qrs.rs`, ports of `openecg.qrs` / `openecg.afib`), the filters (`filters/`), and the
+  request layer (`api.rs`: parsed request in, the JSON text of the Python server out).
+  No global state: a filter that carries values between calls takes them in a state struct.
+- `crates/openvital-py` - the Python binding: the extension module `openvital._core`
+  (PyO3, one abi3 build for every Python >= 3.8). The filters of the Python package call it,
+  so there is one implementation of each filter (see "The Python package" below).
+- `crates/openvital-server` - HTTP server; its program is `openvital` (`openvital.exe`). Filters with state (`abp_ppv`, `pleth_pvi`,
+  `pleth_dpop`, `pleth_spi`, `pkpd_3comp`) get a session keyed by (filter, `invokeid`); sessions idle
+  for an hour are dropped. So `invokeid` must be unique per bed and filter instance.
+  The other filters need no session.
+
+Every filter of the Python library is built in: `abp_ppv`, `pleth_pvi`, `pleth_dpop`,
+`pleth_spi`, `pleth_ptt`, `ecg_hrv`, `ecg_qrs_detector`, `eeg_fft`, `pkpd_3comp`,
+`resp_compliance`, `nirs_cox`, `ecg_mtwa`, `ecg_annotator`, and the model filters `abp_hpi`,
+`sv_dlapco`, `ecg_classifier`, `ecg_beat_noise_detector`.
+Not yet: the `/fhir/...` endpoints.
+
+The model filters need no ML runtime. `nn.rs` has the few 1-D layers their networks use
+(convolution, batch normalisation, pooling, linear, the attention of the non-local block), in
+float32 as torch and keras compute, and the weights are embedded in the binary from
+`crates/openvital-core/weights/*.ovw` (3.7 MB). `parity/export_weights.py` writes those files
+from `parity/pyfilters/*.pth` and `*.h5` - rerun it when a model changes (once in an
+environment with torch, once in one with keras).
+
+`GET /` returns `crates/openvital-core/filters.json`. It is also where the Python package
+takes each filter's `cfg` from. It was written from the `cfg` of the Python reference
+implementations by `parity/dump_cfgs.py` - rerun that after changing a cfg there.
+
+## Build and run
+
+    CARGO_TARGET_DIR=~/data/openvital-rs-target cargo build --release   # keep target/ off /mnt/tank
+    ~/data/openvital-rs-target/release/openvital 3000 0.0.0.0
+
+## The Python package
+
+`pip install openvital` installs the same core as `openvital._core`. A built-in filter
+module is two lines (`openvital/filters/abp_ppv.py`):
+
+    from openvital._builtin import bind
+    cfg, run = bind(__name__)
+
+`cfg` and `run(inp, opt, cfg)` behave as before, so `python -m openvital` (legacy and FHIR
+API), vitaldb's `run_filter` and direct callers need no change, and no longer need scipy,
+torch or tensorflow. A filter's state between calls is a `Session` of the core, kept in the
+caller's `cfg['state']`. Inputs may be lists or numpy arrays; None and NaN are missing samples.
+
+    VIRTUAL_ENV=~/venvs/openvital-fm maturin develop --release        # build into openvital/ of a checkout
+    maturin build --release --zig --compatibility manylinux2014 -o DIR   # wheels (also --target
+                                                                          # aarch64-unknown-linux-gnu, x86_64-pc-windows-gnu)
+
+The Python implementations the filters were ported from are kept in `parity/pyfilters/`
+(with their model files) as the reference of the parity tests. They are not part of the
+package. `tests/test_filters.py` runs on the package, and with `OPENVITAL_TEST_REF=1` on the
+reference. `parity_all.py` and `parity_edge.py` take `binding` in place of the server URL to
+compare the package, instead of the server, with the reference.
+
+## Python filters stay usable
+
+The wire protocol is the one of `python -m openvital`, so a client cannot tell the servers
+apart. A filter that is not built in here - any filter a user wrote in Python - is passed
+on to a Python server running next to this one:
+
+    python -m openvital 3001 127.0.0.1 [FILTER_FOLDER] &
+    openvital 3000 0.0.0.0 --python http://127.0.0.1:3001
+
+`GET /` then lists the built-in filters followed by those only the Python server has, and a
+`POST` for one of the latter is forwarded unchanged (request, answer and status code).
+A filter that exists on both sides is computed here. Without `--python`, a filter that is
+not built in answers 503, as the Python server does for a filter it could not load.
+
+## Same numbers as the Python library
+
+Since the fixes of 2026-12-12 the Python library and this port compute the same thing; the
+differences listed in the stage-2 version of this file are gone:
+
+- `openvital.band_pass` filters with second-order sections, as here (the (b, a) form was
+  unstable: largest pole radius 1.033 for 0.1-0.5 Hz at 100 Hz, 1.007 for 0.5-15 Hz at
+  500 Hz, 1.001 for 0.01-100 Hz at 500 Hz). Both start each section from its steady state in
+  closed form, so a constant input gives exactly zero.
+- State carried between calls is per (filter, `invokeid`) on both sides: here a session,
+  in Python `cfg['state']` from `openvital.StateStore`. `invokeid` must be unique per bed
+  and filter instance.
+- A record whose value is NaN or infinite is not sent (`openvital.clean_result`, `out.rs`).
+- The filter fixes themselves (`pleth_pvi` float envelopes and carried value, `pleth_spi`
+  bin, `pleth_ptt` pairing and output order, `ecg_hrv` spectrum and edge beats,
+  `ecg_qrs_detector` without beats, `eeg_fft` power in uV2, `nirs_cox` bin edges and
+  guards, `pkpd_3comp` syringe change, `resp_compliance` track names) are ported one to one.
+
+## Parity
+
+    python rust/parity/make_cases.py VITAL_DIR NATIVE_DIR 12 20   # test segments from .vital files
+    python rust/parity/parity_all.py FILTER NATIVE_DIR [DISTILL_DIR]   # server on :3111
+    python rust/parity/parity_abp_ppv.py CASES_DIR 40
+    python rust/parity/parity_abp_hpi.py CASES_DIR 20
+    python rust/parity/parity_edge.py                             # odd requests
+    python rust/parity/load.py NATIVE_DIR                         # throughput per filter
+    python rust/parity/impact_and_load.py CASES_DIR               # effect of the band-pass bug
+
+Each case is one bed: its windows go to the server in order under one invokeid, and the
+Python filter gets one state dict for the case. The Python result goes through
+`openvital.clean_result`, as in the Python server. A window agrees when every number of the
+response matches within 1e-6. `parity/sos.py` is an independent scipy band-pass
+(`tests/test_filters.py` checks `openvital.band_pass` against scipy).
+
+Results (2026-12-12, after the fixes; VitalDB Open: 12 cases at 500 Hz ECG / pleth and
+128 Hz EEG, 20 cases of 100 Hz pieces; `abp_ppv` on 40 cases at 100 Hz):
+
+| filter | windows | agree | note |
+|---|---|---|---|
+| `abp_ppv` | 13,587 | 100 % | |
+| `pleth_pvi` | 1,184 | 99.6 % | 5 windows, see below; Python 374 ms per window |
+| `pleth_dpop` | 1,280 | 99.3 % | 9 windows, see below; Python 163 ms per window |
+| `pleth_spi` | 1,280 | 100 % | |
+| `pleth_ptt` | 1,280 | 100 % | |
+| `ecg_hrv` | 782 | 100 % | no call fails any more |
+| `ecg_qrs_detector` | 1,184 | 99.7 % | 4 windows, see below |
+| `eeg_fft` | 400 | 100 % | |
+| `pkpd_3comp` | 1,440 | 100 % | 7 models, pump volumes from the cases |
+| `nirs_cox` | 24 | 100 % | oximetry made up from the pressure track |
+| `resp_compliance` | 480 | 100 % | made-up breaths |
+| `ecg_mtwa` | 283 | 100 % | waves compared sample by sample, largest difference 8e-8 |
+| `ecg_annotator` | 480 | 99.8 % | 1 window, see below |
+| `abp_hpi` | 1,800 | 100 % | `parity_abp_hpi.py`: 20-s windows of adjacent pieces; 592 with a value, all identical |
+| `sv_dlapco` | 180 | 100 % | within 1e-3 (float32); largest relative difference 4e-7; with and without demographics |
+| `ecg_classifier` | 480 | 100 % | 16,584 labels; Python side in an environment with keras |
+| `ecg_beat_noise_detector` | 480 | 100 % | 8,714 labels, after the tie fix below |
+
+The model filters are compared with `TOL=1e-3` (they compute in float32; labels and the
+integer HPI must be equal).
+
+Odd requests (`parity_edge.py`): 216 cases, 214 agree; the two that differ are the
+constant ECG and the constant flow / pressure described below.
+
+Throughput (measured 2026-12-11, before the fixes; `load.py`, 300 beds x 2 calls, 64 client threads on the same 64-core machine,
+500 Hz waves of the default interval): 447 requests/s for `ecg_hrv` (241 kB bodies, 300 s of
+ECG), 1,300 for `ecg_qrs_detector`, 2,100-3,200 for the others; every request answered.
+
+The port follows the Python code statement by statement, including where Python raises
+(the server then answers 500, as the Python server does).
+
+JSON floats are parsed with serde_json's `float_roundtrip`: without it a 1-ULP parsing error
+moved the first-maximum choice on flat samples and changed PPV in 7 windows.
+
+Where the two sides differ, and why:
+
+- `pleth_dpop` and `pleth_pvi`, under 1 % of windows: the respiratory-rate step picks minima of the pulse
+  envelope, which has plateaus equal up to rounding; NumPy's BLAS `dot` and a plain sum
+  round them differently. Python with a plain sum instead of `np.dot` gives the Rust values.
+- `ecg_qrs_detector`, windows starting with a 10-s gap: Python sometimes emits an
+  "AFib = 0" mark for the gap and sometimes not (rounding noise, see above); Rust never
+  does. R peaks and QRS widths are identical.
+- `ecg_annotator`, 1 window of 480: the P wave lies on a run of equal samples, where the
+  wavelet transform is zero up to rounding and its zero crossing falls 2 samples apart.
+- An exactly constant ECG, and `resp_compliance` with constant flow and pressure: the
+  Python result is rounding noise (spurious R peaks; 1 / compliance around 1e-17).
+
+Found while porting the last six filters, and fixed on the Python side as well:
+
+- `ecg_beat_noise_detector` picked its candidate peaks with scipy's
+  `find_peaks(distance=...)`, which ranks peaks with an unstable sort. With equal heights
+  (55 of 80 peaks in a 10-s segment of a wave with few distinct levels) the choice depended
+  on NumPy's sort, that is on the CPU. Both sides now keep the later of two equal peaks;
+  agreement went from 87 % to 100 %.
+- `sv_dlapco` failed on an empty wave and on a single sample, and gave a stroke volume for a
+  flat line; all three now give no value.
+- `abp_hpi` failed when the wave contained a null.
+
+Time per request (one core, HTTP included; Python in parentheses, torch and keras use
+several cores): `ecg_classifier` 13 ms (100), `sv_dlapco` 25 ms (28), `ecg_annotator` 6 ms (8),
+`ecg_mtwa` 198 ms (395), `abp_hpi` 1 ms, `ecg_beat_noise_detector` 66 ms (26).
+
+## Left as it is, on both sides
+
+Questions of intent rather than of arithmetic - see the report of 2026-12-12:
+`pleth_dpop` accepts a beat only when its amplitude is between 20 and 100 (a pressure range,
+applied to a pleth in device units); `pleth_spi` scores amplitude against a normal
+distribution of mean 1 and SD 0.2; `eeg_fft` removes the baseline with a 91-sample
+Savitzky-Golay filter (it takes most of the power below 2 Hz at 128 Hz, and the cut-off
+moves with the sampling rate); a failed respiratory-rate estimate is reported as 13 /min;
+waves are downsampled to 100 Hz by taking every n-th sample; `abp_hpi` is not predictive
+(one BatchNorm layer shared by five convolutions - the port reproduces it as it is).

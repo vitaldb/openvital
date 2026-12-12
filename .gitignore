@@ -10,3 +10,7 @@ dist/
 .mypy_cache/
 .venv/
 .env
+
+# Rust core built in place by `maturin develop`
+openvital/_core*.so
+openvital/_core*.pyd

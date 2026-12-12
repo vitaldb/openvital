@@ -1,0 +1,20 @@
+[package]
+name = "openvital-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "openvital filter server: many beds, per-session filter state"
+
+# the program is `openvital` (openvital.exe on Windows): the filter server is the product
+[[bin]]
+name = "openvital"
+path = "src/main.rs"
+
+[dependencies]
+openvital-core = { path = "../openvital-core" }
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+flate2 = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"

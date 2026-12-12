@@ -1,0 +1,15 @@
+[package]
+name = "openvital-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Biosignal filters of openvital (Rust core)"
+
+[dependencies]
+rustfft = "6"
+libm = "0.2"
+ryu = "1"
+# No serde_json features here: a feature would be switched on for the whole program that uses
+# this crate (vrnserver sends its units JSON with sorted keys). The server and the Python
+# module ask for preserve_order and float_roundtrip themselves.
+serde_json = "1"

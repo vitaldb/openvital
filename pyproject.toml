@@ -1,5 +1,9 @@
+# The built-in filters are the Rust core (rust/crates/openvital-core), built into the
+# extension module openvital._core by maturin. One abi3 wheel per platform serves
+# every Python >= 3.8. Development build: `maturin develop --release`.
 [build-system]
-requires = ["setuptools"]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
 
 [project]
 name = "openvital"
@@ -31,32 +35,30 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
 ]
-# Required deps: numpy + openecg (which itself is numpy-only). The HTTP
-# filter server (`python -m openvital`) uses stdlib `http.server` since 0.3.0
-# — sanic is no longer required. Heavier deps live in optional extras —
-# install only what your filter modules need.
+# numpy + openecg serve the helper functions of `import openvital` (band_pass,
+# detect_peaks, ...), which filters written in Python use. The built-in filters
+# themselves need neither: they run in the Rust core, models included.
 dependencies = [
     "numpy",
     "openecg>=0.11.0",
 ]
 
 [project.optional-dependencies]
-# Required by abp_hpi, abp_ppv, pleth_*, resp_compliance, sv_dlapco etc.
-# (anything that uses scipy.signal or band_pass/detect_peaks).
-signal = ["scipy"]
-# ecg_classifier (rhythm + beat classification with model_rhythm.h5).
-ml-tf = ["tensorflow>=2.6", "keras"]
-# ecg_beat_noise_detector (UniMSNet.pth).
-ml-torch = ["torch"]
-# Everything (including all ML backbones).
-all = ["scipy", "tensorflow>=2.6", "keras", "torch"]
+# Until 0.4.0 the built-in filters needed these extras (scipy, tensorflow, torch).
+# They no longer do; the names stay so that existing install commands keep working.
+signal = []
+ml-tf = []
+ml-torch = []
+# openvital.fm.nn (foundation model: encoders + transformer).
+fm = ["torch"]
+all = ["torch"]
 
 [project.urls]
 Homepage = "https://github.com/vitaldb/openvital"
 Repository = "https://github.com/vitaldb/openvital"
 
-[tool.setuptools]
-packages = ["openvital", "openvital.filters"]
-
-[tool.setuptools.package-data]
-"openvital.filters" = ["*.h5", "*.pth"]
+[tool.maturin]
+manifest-path = "rust/crates/openvital-py/Cargo.toml"
+module-name = "openvital._core"
+features = ["pyo3/extension-module"]
+include = [{ path = "LICENSE*", format = "sdist" }]

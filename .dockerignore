@@ -3,7 +3,7 @@
 build
 dist
 *.egg-info
-__pycache__
+**/__pycache__
 *.pyc
 *.pyo
 .venv
@@ -11,6 +11,9 @@ venv
 .idea
 .vscode
 .DS_Store
-README.md
-LICENSE
-pyproject.toml
+# the wheel is built inside the image: leave out a locally built core and what the build does not need
+openvital/_core*
+rust/parity
+ppv-re
+scripts
+tests

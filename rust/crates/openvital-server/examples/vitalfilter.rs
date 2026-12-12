@@ -1,0 +1,81 @@
+//! Runs filters over a .vital file as a packet stream and prints what they add:
+//!   cargo run --release --example vitalfilter -- FILE.vital abp_ppv sv_dlapco ...
+//! The file's packets are pushed in pieces of 64 kB, as frames would arrive.
+use flate2::read::GzDecoder;
+use openvital_core::stream::{BedStream, Config};
+use openvital_core::vital;
+use std::collections::BTreeMap;
+use std::io::Read;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mods: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    let mut raw = Vec::new();
+    GzDecoder::new(std::fs::File::open(&args[1]).expect("file")).read_to_end(&mut raw).expect("gzip");
+    assert_eq!(&raw[..4], b"VITA");
+    let hlen = u16::from_le_bytes([raw[8], raw[9]]) as usize;
+    let body = &raw[10 + hlen..];
+    let mut bed = BedStream::new(&mods, Config::default()).expect("filters");
+    // whole packets per push
+    let (mut pos, mut start, mut n_in) = (0usize, 0usize, 0usize);
+    let mut out = Vec::new();
+    let t = std::time::Instant::now();
+    while pos + 5 <= body.len() {
+        let n = u32::from_le_bytes(body[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        if pos + 5 + n > body.len() {
+            break;
+        }
+        pos += 5 + n;
+        n_in += 1;
+        if pos - start >= 65536 {
+            out.extend(bed.push(&body[start..pos]).expect("push"));
+            start = pos;
+        }
+    }
+    out.extend(bed.push(&body[start..pos]).expect("push"));
+    let secs = t.elapsed().as_secs_f64();
+    let mut names = BTreeMap::new();
+    let mut stats: BTreeMap<u16, (usize, f64, f64, f64, f64)> = BTreeMap::new();
+    for (typ, b) in vital::split(&out).expect("output") {
+        if typ == vital::PKT_TRK {
+            let trk = vital::parse_trk(b).unwrap();
+            names.insert(trk.tid, (trk.name, trk.rec_type));
+        } else if typ == vital::PKT_REC {
+            let r = vital::parse_rec(b).unwrap();
+            let e = stats.entry(r.tid).or_insert((0, f64::MAX, f64::MIN, f64::MAX, f64::MIN));
+            e.0 += 1;
+            e.1 = e.1.min(r.dt);
+            e.2 = e.2.max(r.dt);
+            if names[&r.tid].1 == vital::TYPE_NUM {
+                let v = f32::from_le_bytes(r.data[..4].try_into().unwrap()) as f64;
+                e.3 = e.3.min(v);
+                e.4 = e.4.max(v);
+            }
+        }
+    }
+    // OPENVITAL_DUMP=FILE: every output record as "tid dt value", to compare two builds
+    if let Ok(path) = std::env::var("OPENVITAL_DUMP") {
+        let mut txt = String::new();
+        for (typ, b) in vital::split(&out).expect("output") {
+            if typ == vital::PKT_REC {
+                let r = vital::parse_rec(b).unwrap();
+                let v = match names[&r.tid].1 {
+                    vital::TYPE_NUM => format!("{}", f32::from_le_bytes(r.data[..4].try_into().unwrap())),
+                    vital::TYPE_STR => vital::str_value(r.data),
+                    _ => format!("wav{}", r.data.len()),
+                };
+                txt.push_str(&format!("{} {:.3} {}\n", names[&r.tid].0, r.dt, v));
+            }
+        }
+        std::fs::write(path, txt).expect("dump");
+    }
+    println!("{} packets in ({:.1} MB), {:.1} kB out, {:.2} s", n_in, body.len() as f64 / 1e6, out.len() as f64 / 1e3, secs);
+    for (tid, (name, typ)) in &names {
+        match stats.get(tid) {
+            Some(s) if *typ == vital::TYPE_NUM => println!("  {tid} {name}: {} records over {:.0} s, values {:.2} to {:.2}", s.0, s.2 - s.1, s.3, s.4),
+            Some(s) => println!("  {tid} {name}: {} records over {:.0} s", s.0, s.2 - s.1),
+            None => println!("  {tid} {name}: no records"),
+        }
+    }
+    println!("{:?}", bed.messages());
+}
