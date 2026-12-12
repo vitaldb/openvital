@@ -412,10 +412,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openecg-core"
+version = "0.1.0"
+source = "git+https://github.com/vitaldb/openecg?tag=core-v0.1.0#ce5443b737379d48edf50663262a5f023c4d720f"
+
+[[package]]
 name = "openvital-core"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "openecg-core",
  "rustfft",
  "ryu",
  "serde_json",

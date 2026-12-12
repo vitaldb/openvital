@@ -4,7 +4,7 @@ Open-source Python library for biosignal analysis. Provides signal processing ut
 
 `openvital` is the successor to [pyvital](https://github.com/vitaldb/pyvital) — same authors, broader scope. Where pyvital focused on ECG, openvital expands to cover the full multi-signal panel of a clinical patient monitor.
 
-QRS detection delegates to [`openecg`](https://pypi.org/project/openecg/) (gradient-thresholded detector validated at micro-F1 = 0.994 on MIT-BIH Arrhythmia DB).
+QRS detection delegates to [`openecg`](https://pypi.org/project/openecg/) (gradient-thresholded detector validated at micro-F1 = 0.990 on MIT-BIH Arrhythmia DB, 48 records, 100 ms tolerance; openecg-core 0.1.0).
 
 ## Installation
 

@@ -253,7 +253,7 @@ def detect_qrs(data, srate, return_widths=False):
     """Find QRS R-peaks and return their sample indices.
 
     Delegates to ``openecg.detect_qrs`` (gradient-thresholded detector,
-    micro-F1 = 0.994 on MIT-BIH Arrhythmia DB at 100 ms tolerance — beats
+    micro-F1 = 0.990 on MIT-BIH Arrhythmia DB at 100 ms tolerance — beats
     the original Pan-Tompkins implementation by +5.7 F1 points across
     all 48 records). Validation script: openecg/scripts/validate_qrs_mitdb.py.
 

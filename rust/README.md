@@ -4,7 +4,7 @@ A filter server for many beds, speaking the wire protocol of `python -m openvita
 (`GET /`, `POST /<modname>` with gzip JSON in and out).
 
 - `crates/openvital-core` - signal helpers (`dsp.rs`), QRS detection and the AFib rule
-  (`qrs.rs`, ports of `openecg.qrs` / `openecg.afib`), the filters (`filters/`), and the
+  (QRS detection, QRS width and the AFib rules come from the crate `openecg-core` of the openecg repository, the same code the Python package openecg runs), the filters (`filters/`), and the
   request layer (`api.rs`: parsed request in, the JSON text of the Python server out).
   No global state: a filter that carries values between calls takes them in a state struct.
 - `crates/openvital-py` - the Python binding: the extension module `openvital._core`
@@ -185,3 +185,17 @@ Savitzky-Golay filter (it takes most of the power below 2 Hz at 128 Hz, and the 
 moves with the sampling rate); a failed respiratory-rate estimate is reported as 13 /min;
 waves are downsampled to 100 Hz by taking every n-th sample; `abp_hpi` is not predictive
 (one BatchNorm layer shared by five convolutions - the port reproduces it as it is).
+
+## Filters on a packet stream
+
+`openvital_core::stream::BedStream` takes a bed's Vital Recorder packets as they arrive
+(track infos and records) and returns the packets of the filters' outputs: no JSON, the
+windows are cut and the input tracks found as Vital Recorder does, and each bed keeps its
+filters' state. vrnserver runs a bed's `[FILT/...]` filters this way.
+
+Besides the 17 window filters a BedStream runs filters that read the stream sample by
+sample (`stream::LIVE_FILTERS`), which `api::invoke` cannot:
+
+- `ecg_qrs_stream`: R peaks, QRS widths and the AFib decision of openecg's streaming
+  detector (`openecg_core::QrsStream`). A beat comes out 2 to 4 s after it happened, once;
+  `ecg_qrs_detector` gives it at the end of its 40-s window.
