@@ -20,6 +20,7 @@ pub enum Session {
     PlethSpi(pleth_spi::State),
     Pkpd(pkpd_3comp::State),
     EcgQrs(ecg_qrs_detector::State),
+    EcgBeatNoise(ecg_beat_noise_detector::State),
 }
 
 /// A fresh session for the filter, or None when the filter is not ported.
@@ -31,8 +32,9 @@ pub fn new_session(modname: &str) -> Option<Session> {
         "pleth_spi" => Session::PlethSpi(Default::default()),
         "pkpd_3comp" => Session::Pkpd(Default::default()),
         "ecg_qrs_detector" => Session::EcgQrs(Default::default()),
+        "ecg_beat_noise_detector" => Session::EcgBeatNoise(Default::default()),
         "pleth_ptt" | "ecg_hrv" | "eeg_fft" | "resp_compliance" | "nirs_cox" | "abp_hpi"
-        | "sv_dlapco" | "ecg_classifier" | "ecg_beat_noise_detector" | "ecg_annotator" | "ecg_mtwa" => Session::Stateless,
+        | "sv_dlapco" | "ecg_classifier" | "ecg_annotator" | "ecg_mtwa" => Session::Stateless,
         _ => return None,
     })
 }
@@ -121,9 +123,20 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
     let out = match (modname, session) {
         ("abp_ppv", Session::AbpPpv(st)) => {
             let (vals, srate) = first_wave!();
-            match abp_ppv::run(&vals, srate, st)? {
-                None => Out::Null,
-                Some(o) => Out::Tracks(vec![Out::one(&interval, o.ppv), Out::one(&interval, o.spv), Out::one(&interval, o.rr)]),
+            // option "method": "Philips type" (or anything starting with p), else the default
+            let philips = posts.get("options").and_then(|o| o.get("method")).and_then(Value::as_str).is_some_and(|m| m.trim().to_lowercase().starts_with('p'));
+            if philips {
+                match abp_ppv::run_philips(&vals, srate)? {
+                    None => Out::Null,
+                    Some(v) => Out::Tracks(vec![Out::one(&interval, v), vec![], vec![]]),
+                }
+            } else {
+                // the default method reads the last 30 s of the window
+                let keep = ((abp_ppv::DEFAULT_SECONDS * srate).round() as usize).min(vals.len());
+                match abp_ppv::run(&vals[vals.len() - keep..], srate, st)? {
+                    None => Out::Null,
+                    Some(o) => Out::Tracks(vec![Out::one(&interval, o.ppv), Out::one(&interval, o.spv), Out::one(&interval, o.rr)]),
+                }
             }
         }
         ("pleth_pvi", Session::PlethPvi(st)) => {
@@ -208,8 +221,8 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
             let (vals, srate) = first_wave!();
             ecg_classifier::run(&vals, srate, num(overlap_v, "overlap")?)?
         }
-        ("ecg_beat_noise_detector", _) => match wave(nth(inputs, 0)?)? {
-            Some((vals, srate)) => ecg_beat_noise_detector::run(&vals, srate, num(overlap_v, "overlap")?)?,
+        ("ecg_beat_noise_detector", Session::EcgBeatNoise(st)) => match wave(nth(inputs, 0)?)? {
+            Some((vals, srate)) => ecg_beat_noise_detector::run(&vals, srate, num(overlap_v, "overlap")?, st)?,
             None => Out::Tracks(vec![vec![]]),
         },
         ("ecg_annotator", _) => {

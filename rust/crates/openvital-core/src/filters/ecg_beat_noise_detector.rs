@@ -1,267 +1,169 @@
-//! Beat type (N, S, V, U) and noise intervals (port of `ecg_beat_noise_detector.py`).
+//! Beat types and noise intervals from openecg: the streaming QRS detector
+//! (`openecg_core::QrsStream`, with its codec check) finds the beats and judges their quality,
+//! and the codec_v7 network (`openecg_core::codec::classify_beats`) gives each beat its type.
+//!
+//! It replaces a per-candidate CNN (UniMSNet) with rule-based noise intervals that flagged
+//! 42 to 49 % of clean ECG as noise (MIT-BIH DS2, INCART) and cost 6.8 ms CPU per second of ECG.
+//! Measured by openecg on held-out data (beats within 150 ms, Se / PPV):
+//!
+//! | | MIT-BIH DS2 | INCART I09–I23 |
+//! |---|---|---|
+//! | N | 0.990 / 0.952 | 0.961 / 0.983 |
+//! | V | 0.933 / 0.958 | 0.810 / 0.968 |
+//!
+//! Output, one text track BEAT_NOISE, as before:
+//! - at each beat its type: `N` (sinus), `V` (PVC), `P` (paced), `F` (fusion), `U` (unknown, or
+//!   a beat of low quality: SQI below 0.67 or an artefact by shape / baseline step).
+//!   Supraventricular beats (S) are not told apart: the network's training labels merge them
+//!   with sinus, and an RR rule was not reliable (MIT-BIH DS2 Se 0.10).
+//! - `Noise_startK` / `Noise_endK` around noise: 1 s on both sides of a low-quality beat, and
+//!   every gap of more than 3 s between good beats (a flat or lost lead gives no beat at all).
+//!   K numbers the intervals of a session; an interval can begin in one window and end in a
+//!   later one.
+//!
+//! Called every 8 s with the last 16 s (interval 16, overlap 8); the detector is kept between
+//! calls like `ecg_qrs_detector`'s. Beats come 1.5 to 4 s after they happened, noise intervals
+//! 7 s (they wait until no beat that would end a gap can come any more).
 
 use crate::dsp::*;
-use crate::nn::*;
 use crate::out::*;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use openecg_core::codec::{classify_beats, BEAT_FUSION, BEAT_PACED, BEAT_PVC, BEAT_SINUS};
+use openecg_core::{QrsStream, StreamParams, CODEC_SQI, SQI_THRESHOLD};
 
-fn weights() -> &'static Weights {
-    static W: OnceLock<Weights> = OnceLock::new();
-    W.get_or_init(|| Weights::parse(include_bytes!("../../weights/ecg_beat_noise_detector.ovw")))
+/// Seconds a noise decision waits: the detector's 4 s, and the 3 s a gap must exceed.
+const DECIDE_LAG: f64 = 7.0;
+const GAP: f64 = 3.0;
+const PAD: f64 = 1.0;
+
+#[derive(Default)]
+pub struct State {
+    qs: Option<QrsStream>,
+    fs: f64,
+    /// the last `overlap` seconds of the window before
+    tail: Vec<f64>,
+    /// (sample, good) of the beats not older than what is still to be decided, by the detector's count
+    beats: Vec<(u64, bool)>,
+    /// good beat before `decided` (a gap is measured from it)
+    last_good: Option<u64>,
+    /// samples before this are decided
+    decided: u64,
+    /// the open noise interval's number
+    open: Option<u64>,
+    count: u64,
 }
 
-const N_: usize = 0;
-const S_: usize = 1;
-const V_: usize = 2;
-const U_: usize = 3;
-const P_: usize = 4;
-const NAMES: [&str; 5] = ["N", "S", "V", "U", "P"];
-
-/// UniMSNet class scores of a 200-sample beat scaled to 0..1.
-pub fn logits(x: &[f32]) -> Res<Vec<f32>> {
-    let w = weights();
-    let x = T::from_signal(x);
-    let mut t = T::cat(&[w.conv_same("small_conv", &x)?.relu(), w.conv_same("medium_conv", &x)?.relu(), w.conv_same("large_conv", &x)?.relu()]);
-    let y = w.conv_same("conv12", &w.conv_same("conv11", &t)?.relu())?;
-    t = y.add(&t).relu().maxpool(5, 2, 0, false);
-    for b in ["2", "3", "4"] {
-        let id = w.conv(&format!("shortcut{b}"), &t, 0, 1)?;
-        let y = w.conv_same(&format!("conv{b}2"), &w.conv_same(&format!("conv{b}1"), &t)?.relu())?;
-        t = y.add(&id).relu().maxpool(5, 2, 0, false);
-    }
-    w.linear("fc2", &relu_vec(w.linear("fc1", &t.gap())?))
+fn params() -> StreamParams {
+    StreamParams { codec_sqi: CODEC_SQI, ..Default::default() }
 }
 
-fn ptp(x: &[f64]) -> f64 {
-    x.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - x.iter().cloned().fold(f64::INFINITY, f64::min)
-}
-
-fn noise_score(seg: &[f64]) -> f64 {
-    if seg.len() < 2 || ptp(seg) < 1e-8 {
-        return 0.0;
-    }
-    let lo = seg.iter().cloned().fold(f64::INFINITY, f64::min);
-    let r = ptp(seg);
-    let norm: Vec<f64> = seg.iter().map(|v| (v - lo) / r).collect();
-    let grad: Vec<f64> = norm.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
-    let mag = grad.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let freq = grad.iter().filter(|g| **g > 0.3).count() as f64;
-    mag * (freq + 1.0)
-}
-
-type Iv = [usize; 2];
-
-fn noise_from_u_beat(x: &[f64], r_peaks: &[usize], pred: &BTreeMap<usize, usize>, srate: usize) -> Vec<Iv> {
-    let scores: Vec<(usize, usize, f64)> = r_peaks.windows(2).map(|w| (w[0], w[1], noise_score(&x[w[0]..w[1]]))).collect();
-    let nn: Vec<f64> = scores.iter().filter(|s| pred.get(&s.0) == Some(&N_) && pred.get(&s.1) == Some(&N_)).map(|s| s.2).collect();
-    if nn.is_empty() {
-        return vec![];
-    }
-    let th = mean(&nn) * 1.5;
-    let mut noisy = BTreeSet::new();
-    for &(a, b, score) in &scores {
-        let (pa, pb) = (pred.get(&a) == Some(&U_), pred.get(&b) == Some(&U_));
-        if (pa || pb) && score > th {
-            if pa {
-                noisy.insert(a);
-            }
-            if pb {
-                noisy.insert(b);
-            }
-        }
-    }
-    noisy.into_iter().map(|p| [p.saturating_sub(srate), (p + srate).min(x.len())]).collect()
-}
-
-fn isoelectric(x: &[f64], srate: usize, threshold: f64, min_dur: f64) -> Vec<Iv> {
-    let min_len = (min_dur * srate as f64) as usize;
-    let n = x.len();
-    let mut flat = vec![false; n];
-    for i in 0..n.saturating_sub(min_len) {
-        if ptp(&x[i..i + min_len]) < threshold {
-            flat[i..i + min_len].fill(true);
-        }
-    }
-    let mut out = vec![];
-    let (mut inside, mut start) = (false, 0);
-    for (i, &f) in flat.iter().enumerate() {
-        if f && !inside {
-            inside = true;
-            start = i;
-        } else if !f && inside {
-            inside = false;
-            if i - start >= min_len {
-                out.push([start.saturating_sub(srate), (i + srate).min(n)]);
-            }
-        }
-    }
-    if inside && n - start >= min_len {
-        out.push([start.saturating_sub(srate), n]);
-    }
-    out
-}
-
-fn irregular_u(n: usize, pred: &BTreeMap<usize, usize>, srate: usize, std_thresh: f64, min_seq: usize) -> Vec<Iv> {
-    let mut seqs: Vec<Vec<usize>> = vec![];
-    let mut cur: Vec<usize> = vec![];
-    for (&peak, &p) in pred {
-        if p == U_ {
-            cur.push(peak);
-        } else if p != P_ {
-            if cur.len() >= min_seq {
-                seqs.push(std::mem::take(&mut cur));
-            }
-            cur.clear();
-        }
-    }
-    if cur.len() >= min_seq {
-        seqs.push(cur);
-    }
-    let mut out = vec![];
-    for seq in seqs {
-        let d: Vec<f64> = seq.windows(2).map(|w| (w[1] - w[0]) as f64).collect();
-        if seq.len() > 1 && std(&d) > std_thresh {
-            let a = seq[0].saturating_sub(2 * srate);
-            let b = (seq[seq.len() - 1] + 2 * srate).min(n);
-            if !pred.iter().any(|(&p, &c)| c == S_ && a <= p && p <= b) {
-                out.push([a, b]);
-            }
-        }
-    }
-    out
-}
-
-fn steep_slope(x: &[f64], pred: &BTreeMap<usize, usize>, srate: usize, slope: f64, pad_sec: f64, exclude_sec: f64) -> Vec<Iv> {
-    let n = x.len();
-    let mut mask = vec![true; n];
-    let ex = (exclude_sec * srate as f64) as usize;
-    for &peak in pred.keys() {
-        let (a, b) = (peak.saturating_sub(ex), (peak + ex).min(n));
-        if a < b {
-            mask[a..b].fill(false);
-        }
-    }
-    let pad = (pad_sec * srate as f64) as usize;
-    (0..n.saturating_sub(1))
-        .filter(|&i| (x[i + 1] - x[i]).abs() > slope && mask[i])
-        .map(|p| [p.saturating_sub(pad), (p + pad).min(n)])
-        .collect()
-}
-
-fn consecutive_p(n: usize, pred: &BTreeMap<usize, usize>, srate: usize, min_seq: usize, pad_sec: f64) -> Vec<Iv> {
-    let n_count = pred.values().filter(|&&c| c == N_).count();
-    let s_count = pred.values().filter(|&&c| c == S_).count();
-    if s_count > n_count {
-        return vec![];
-    }
-    let pad = (pad_sec * srate as f64) as usize;
-    let mut out = vec![];
-    let mut cur: Vec<usize> = vec![];
-    let mut flush = |cur: &mut Vec<usize>| {
-        if cur.len() >= min_seq {
-            out.push([cur[0].saturating_sub(pad), (cur[cur.len() - 1] + pad).min(n)]);
-        }
-        cur.clear();
-    };
-    for (&peak, &c) in pred {
-        if c == P_ {
-            cur.push(peak);
-        } else {
-            flush(&mut cur);
-        }
-    }
-    flush(&mut cur);
-    out
-}
-
-fn amp_variation(x: &[f64], pred: &BTreeMap<usize, usize>, srate: usize, ratio: f64, baseline_hz: f64) -> Res<Vec<Iv>> {
-    let (b, a) = butter_high(1, baseline_hz / (0.5 * srate as f64))?;
-    let corrected = filtfilt(&b, &a, x)?;
-    let heights: Vec<f64> = pred.iter().filter(|(_, &c)| c == N_ || c == S_ || c == V_).map(|(&p, _)| corrected[p]).collect();
-    if heights.len() < 2 {
-        return Ok(vec![]);
-    }
-    let lo = heights.iter().cloned().fold(f64::INFINITY, f64::min);
-    let hi = heights.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    Ok(if lo > 1e-6 && hi / lo > ratio { vec![[0, x.len()]] } else { vec![] })
-}
-
-pub fn run(vals: &[f64], srate_orig: f64, overlap: f64) -> Res<Out> {
-    let empty = Out::Tracks(vec![vec![]]);
-    let mut data = interp_undefined(vals);
-    if data.is_empty() || data.iter().any(|v| v.is_nan()) {
-        return Ok(empty);
-    }
-    let srate = 100usize;
-    if srate_orig != 100.0 {
-        data = resample_hz(&data, srate_orig, 100.0);
-    }
-    let n = data.len();
-
-    // candidate peaks: local maxima at least 0.15 s apart, in 10-s segments overlapping 1 s
-    let mut all = BTreeSet::new();
-    for start in (0..n).step_by(9 * srate) {
-        let end = (start + 10 * srate).min(n);
-        if ((end - start) as f64) < srate as f64 * 0.5 {
-            continue;
-        }
-        for p in find_peaks_distance(&data[start..end], (0.15 * srate as f64) as usize) {
-            all.insert(p + start);
-        }
-    }
-
-    let (lb, la) = butter_low(4, 20.0 / (0.5 * srate as f64))?;
-    let mut pred: BTreeMap<usize, usize> = BTreeMap::new();
+pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
+    let n = vals.len();
     let mut track: Trk = vec![];
-    for &peak in &all {
-        if peak < srate || peak + srate > n {
-            continue;
+    if n == 0 || !(srate > 0.0) {
+        *st = State::default();
+        return Ok(Out::Tracks(vec![track]));
+    }
+    let p = params();
+    let ov = ((overlap * srate).round().max(0.0) as usize).min(n);
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan()));
+    let first = st.qs.is_none();
+    let goes_on = !first && st.fs == srate && ov > 0 && ov < n && same(&st.tail, &vals[..ov]);
+    let lag = (DECIDE_LAG * srate).round() as u64;
+    if !goes_on {
+        // a new start: an interval left open ends where the last window ended
+        let mut end = vec![];
+        if let Some(k) = st.open {
+            end.push((N::F(0.0), N::S(format!("Noise_end{k}"))));
         }
-        let filtered = filtfilt(&lb, &la, &data[peak - srate..peak + srate])?;
-        let r = ptp(&filtered);
-        if !(r > 1e-8) {
-            continue;
-        }
-        let lo = filtered.iter().cloned().fold(f64::INFINITY, f64::min);
-        let x: Vec<f32> = filtered.iter().map(|v| ((v - lo) / r) as f32).collect();
-        let c = argmax32(&logits(&x)?);
-        pred.insert(peak, c);
-        // The window before gave the beats of its last `overlap` seconds, except those of its
-        // last second (a beat needs a second of signal after it): given again here they were in
-        // the track twice (21 % of the records at 15 s / 5 s).
-        if c != P_ && !((peak as f64 / srate as f64) < overlap - 1.0) {
-            track.push((N::F(peak as f64 / srate as f64), N::S(NAMES[c].to_string())));
+        let count = st.count;
+        *st = State { qs: Some(QrsStream::new(srate, p)?), fs: srate, count, ..Default::default() };
+        // what the windows before decided: up to `lag` before their end
+        st.decided = if first { 0 } else { (ov as u64).saturating_sub(lag) };
+        track.extend(end);
+    }
+    let Some(qs) = st.qs.as_mut() else { return Err("no detector".into()) };
+    let beats = qs.push(if goes_on { &vals[ov..] } else { vals });
+    let seen = qs.samples_seen();
+    let base = seen as i64 - n as i64;
+    let from = if goes_on || first { 0 } else { ov as i64 - (p.lookahead_s * srate).round() as i64 };
+
+    // beat types: the codec over the stretch that holds this call's beats
+    let new: Vec<(usize, bool)> = beats
+        .iter()
+        .filter_map(|b| {
+            let i = b.index as i64 - base;
+            let good = !(b.sqi < SQI_THRESHOLD) && !b.is_artifact();
+            (i >= from.max(0) && i < n as i64).then_some((i as usize, good))
+        })
+        .collect();
+    for b in &beats {
+        st.beats.push((b.index, !(b.sqi < SQI_THRESHOLD) && !b.is_artifact()));
+    }
+    if !new.is_empty() {
+        let m = srate as usize; // 1 s on both sides: 8 s of beats fit one 10.24-s codec window
+        let lo = new[0].0.saturating_sub(m);
+        let hi = (new[new.len() - 1].0 + m).min(n);
+        let x = interp_undefined(&vals[lo..hi]);
+        let at: Vec<usize> = new.iter().map(|b| b.0 - lo).collect();
+        let kinds = if x.iter().all(|v| v.is_finite()) { classify_beats(&x, srate, &at, 1.0).ok() } else { None };
+        for (k, &(i, good)) in new.iter().enumerate() {
+            let label = match kinds.as_ref().and_then(|c| c[k].kind()) {
+                _ if !good => "U",
+                Some(BEAT_SINUS) => "N",
+                Some(BEAT_PVC) => "V",
+                Some(BEAT_PACED) => "P",
+                Some(BEAT_FUSION) => "F",
+                _ => "U",
+            };
+            track.push((N::F(i as f64 / srate), N::S(label.into())));
         }
     }
 
-    let r_peaks: Vec<usize> = pred.iter().filter(|(_, &c)| c != P_).map(|(&p, _)| p).collect();
-    let mut noise: Vec<Iv> = vec![];
-    if !r_peaks.is_empty() {
-        noise.extend(noise_from_u_beat(&data, &r_peaks, &pred, srate));
-        noise.extend(isoelectric(&data, srate, 0.05, 0.5));
-        noise.extend(irregular_u(n, &pred, srate, 10.0, 2));
-        noise.extend(steep_slope(&data, &pred, srate, 0.9, 0.5, 0.15));
-        noise.extend(consecutive_p(n, &pred, srate, 4, 1.0));
-        noise.extend(amp_variation(&data, &pred, srate, 10.0, 0.5)?);
-    }
-    // merge overlapping intervals
-    noise.sort_by_key(|iv| iv[0]);
-    let mut merged: Vec<Iv> = vec![];
-    for iv in noise {
-        match merged.last_mut() {
-            Some(last) if iv[0] <= last[1] => last[1] = last[1].max(iv[1]),
-            _ => merged.push(iv),
+    // noise, decided up to `lag` before the end: no beat of that stretch can come any more,
+    // nor one that would end a gap begun in it
+    let upto = seen.saturating_sub(lag);
+    if upto > st.decided {
+        st.beats.sort_by_key(|b| b.0);
+        let (pad, gap) = ((PAD * srate).round() as u64, (GAP * srate).round() as u64);
+        let good: Vec<u64> = st.beats.iter().filter(|b| b.1).map(|b| b.0).collect();
+        let bad: Vec<u64> = st.beats.iter().filter(|b| !b.1).map(|b| b.0).collect();
+        let noisy = |t: u64| -> bool {
+            if bad.iter().any(|&b| t + pad >= b && t <= b + pad) {
+                return true;
+            }
+            let next = good.iter().find(|&&g| g > t).copied();
+            let prev = good.iter().rev().find(|&&g| g <= t).copied().or(st.last_good);
+            match (prev, next) {
+                (Some(a), Some(b)) => b - a > gap,
+                (Some(a), None) => seen - a > gap + (p.max_delay_s * srate).round() as u64, // none can still close it
+                (None, _) => false, // nothing to measure from (the start)
+            }
+        };
+        let mut t = st.decided;
+        while t < upto {
+            let on = noisy(t);
+            if on != st.open.is_some() {
+                let dt = (t as i64 - base) as f64 / srate;
+                if on {
+                    st.count += 1;
+                    st.open = Some(st.count);
+                    track.push((N::F(dt.max(0.0)), N::S(format!("Noise_start{}", st.count))));
+                } else if let Some(k) = st.open.take() {
+                    track.push((N::F(dt.max(0.0)), N::S(format!("Noise_end{k}"))));
+                }
+            }
+            t += 1;
         }
+        st.last_good = good.iter().rev().find(|&&g| g < upto).copied().or(st.last_good);
+        st.decided = upto;
+        // keep the beats a later decision can need
+        let keep_from = upto.saturating_sub(pad + gap);
+        st.beats.retain(|b| b.0 >= keep_from);
     }
-    for (i, iv) in merged.iter().enumerate() {
-        // noise up to `overlap` was reported by the window before: an interval begins there at the earliest
-        let from = (overlap * srate as f64).round() as usize;
-        if iv[1] <= from {
-            continue;
-        }
-        track.push((N::F(iv[0].max(from) as f64 / srate as f64), N::S(format!("Noise_start{}", i + 1))));
-        track.push((N::F(iv[1] as f64 / srate as f64), N::S(format!("Noise_end{}", i + 1))));
-    }
+    track.sort_by(|a, b| match (&a.0, &b.0) {
+        (N::F(x), N::F(y)) => x.total_cmp(y),
+        _ => std::cmp::Ordering::Equal,
+    });
+    st.tail = vals[n - ov..].to_vec();
     Ok(Out::Tracks(vec![track]))
 }

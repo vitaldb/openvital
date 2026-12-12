@@ -515,21 +515,30 @@ mod tests {
                 got.push((sec, decode(&out)));
             }
         }
-        // interval 30, overlap 20, lag 1: windows end at 30, 40, 50, 60 s and are computed one second later
-        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [30, 40, 50, 60]);
+        // interval 40, overlap 32, lag 1: windows end at 40, 48, 56 s and are computed one second later
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [40, 48, 56]);
         for (_, (trks, recs)) in &got {
             assert_eq!(trks.iter().map(|t| (t.tid, t.name.as_str(), t.mon_type)).collect::<Vec<_>>(), [(60001, "PPV", 52), (60002, "SPV", 53), (60003, "ART_RR", 0)]);
             assert_eq!(recs.len(), 3);
         }
         // the first window is what the filter gives for the same samples asked directly
-        let vals: Vec<Option<f32>> = (0..3000).map(|i| Some((((art(i as f64 / 100.0) * 100.0).round() as i16) as f64 * 0.01) as f32)).collect();
-        let post = json!({ "interval": 30.0, "overlap": 20.0, "invokeid": 0, "inputs": { "ART": { "srate": 100.0, "vals": vals } }, "options": {} });
+        let vals: Vec<Option<f32>> = (0..4000).map(|i| Some((((art(i as f64 / 100.0) * 100.0).round() as i16) as f64 * 0.01) as f32)).collect();
+        let post = json!({ "interval": 40.0, "overlap": 32.0, "invokeid": 0, "inputs": { "ART": { "srate": 100.0, "vals": vals } }, "options": {} });
         let mut sess = api::new_session("abp_ppv").unwrap();
         let direct: Value = serde_json::from_str(&api::invoke("abp_ppv", &mut sess, &post).unwrap()).unwrap();
         let (_, recs) = &got[0].1;
-        assert_eq!(recs[0], (t0 + 30.0, 60001, direct[0][0]["val"].as_f64().unwrap() as f32));
+        assert_eq!(recs[0], (t0 + 40.0, 60001, direct[0][0]["val"].as_f64().unwrap() as f32));
         assert!(recs[0].2 > 10.0 && recs[0].2 < 22.0, "PPV {}", recs[0].2); // amplitude +-8 % is about 16 %
         assert_eq!(bed.messages(), [("abp_ppv", "Done")]);
+        // method "Philips type": PPV only, an integer, near the same 16 %
+        let mut post = post;
+        post["options"] = json!({ "method": "Philips type" });
+        let mut sess = api::new_session("abp_ppv").unwrap();
+        let p: Value = serde_json::from_str(&api::invoke("abp_ppv", &mut sess, &post).unwrap()).unwrap();
+        let v = p[0][0]["val"].as_f64().unwrap();
+        assert!(v == v.round() && v > 10.0 && v < 22.0, "Philips type PPV {v}");
+        assert_eq!(p[0][0]["dt"].as_f64(), Some(40.0));
+        assert!(p[1].as_array().unwrap().is_empty() && p[2].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -541,7 +550,7 @@ mod tests {
         // named IBP1: found by its monitor type
         art_trk(3, "IBP1").encode_into(&mut frame);
         let mut outs = Vec::new();
-        for sec in 0..32 {
+        for sec in 0..42 {
             art_rec(&mut frame, 3, t0, sec);
             outs.extend(bed.push(&frame).unwrap());
             frame.clear();
@@ -549,13 +558,13 @@ mod tests {
         let pk = vital::split(&outs).unwrap();
         assert_eq!(pk.iter().filter(|p| p.0 == vital::PKT_DEV).count(), 1); // the device once
         let (trks, recs) = decode(&outs);
-        // sv_dlapco (20 s, overlap 10): windows ending at 20 and 30; abp_ppv: one at 30
+        // sv_dlapco (20 s, overlap 10): windows ending at 20, 30 and 40; abp_ppv (40 s): one at 40
         let names: Vec<&str> = trks.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["SV", "CO", "PPV", "SPV", "ART_RR", "SV", "CO"]);
+        assert_eq!(names, ["SV", "CO", "SV", "CO", "PPV", "SPV", "ART_RR", "SV", "CO"]);
         assert!(trks.iter().all(|t| t.did == 9));
         assert_eq!(trks[0].tid, 60001 + 16);
         let co: Vec<f32> = recs.iter().filter(|r| r.1 == 60001 + 17).map(|r| r.2).collect();
-        assert!(co.len() == 2 && co.iter().all(|c| *c > 1.0 && *c < 12.0), "CO {:?}", co);
+        assert!(co.len() == 3 && co.iter().all(|c| *c > 1.0 && *c < 12.0), "CO {:?}", co);
         // a day later: a new start, nothing of before is used and nothing fails
         let mut later = Vec::new();
         for sec in 0..22 {
@@ -569,7 +578,7 @@ mod tests {
         let mut bed = BedStream::new(&["abp_ppv"], Config::default()).unwrap();
         let mut f = Vec::new();
         Trk { tid: 1, rec_type: vital::TYPE_NUM, fmt: 1, name: "HR".into(), ..Default::default() }.encode_into(&mut f);
-        for sec in 0..40 {
+        for sec in 0..45 {
             vital::put_rec(&mut f, t0 + sec as f64, 1, &72f32.to_le_bytes());
         }
         assert!(bed.push(&f).unwrap().is_empty());

@@ -159,3 +159,145 @@ pub fn run_traced(vals: &[f64], srate: f64, st: &mut State, mut trace: Option<&m
     }
     Ok(Some(Output { ppv: median(&ppvs), spv: median(&spvs), rr }))
 }
+
+// ------------------------------------------------------------------------- method "Philips type"
+
+/// Seconds of wave the default method reads: the last 30 s of the window.
+pub const DEFAULT_SECONDS: f64 = 30.0;
+
+/// The PPV of the last 32 s computed the way the Philips IntelliVue numeric was found to be
+/// (reconstructed from 100 recordings of 2023 with the monitor's PPV beside the 125 Hz
+/// arterial wave; on 40 held-out cases the integer agrees exactly in 56 % of refreshes and
+/// within 1 in 91 %). It is not Philips' code; how the monitor blanks the value or treats
+/// ectopic beats is not known.
+///
+/// 1. Beats on the wave resampled to 125 Hz: upstrokes (maximum slope above 40 % of the 98.5th
+///    percentile of the slope, per 10 s), SYS the maximum within 0.4 s after the upstroke and
+///    DIA the minimum within 0.25 s before it, on the wave smoothed with a Gaussian of 12 ms;
+///    PP = round(SYS) − round(DIA + 0.25), in whole mmHg.
+/// 2. Four blocks of 8 s ending at the window's end; in each, beats whose PP is more than 20 %
+///    from the block median are left out and PPV = 100·(PPmax − PPmin)/((PPmax + PPmin)/2).
+/// 3. PPV = the mean of the four, rounded half up. `None` when a block has fewer than 2 beats.
+///
+/// The monitor shows the value about 5 s after the newest block ends; this filter gives it at
+/// the window's end.
+pub fn run_philips(vals: &[f64], srate: f64) -> Res<Option<f64>> {
+    const FS: f64 = 125.0;
+    const BLOCK: f64 = 8.0;
+    if !(srate > 0.0) {
+        return Ok(None);
+    }
+    let x = resample_hz(&interp_undefined(vals), srate, FS);
+    let n = x.len();
+    let dur = n as f64 / FS;
+    if dur < 4.0 * BLOCK || x.iter().any(|v| !v.is_finite()) {
+        return Ok(None);
+    }
+    let (t, pp) = philips_beats(&x, FS)?;
+    let mut sum = 0.0;
+    for j in 0..4 {
+        let e = dur - BLOCK * j as f64;
+        let mut p: Vec<f64> = t.iter().zip(&pp).filter(|(t, pp)| **t > e - BLOCK && **t <= e && **pp > 3.0 && **pp < 250.0).map(|(_, pp)| *pp).collect();
+        if p.len() < 2 {
+            return Ok(None);
+        }
+        let m = median(&p);
+        p.retain(|v| (v - m).abs() <= 0.2 * m);
+        if p.len() < 2 {
+            return Ok(None);
+        }
+        let (mn, mx) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+        sum += 200.0 * (mx - mn) / (mx + mn);
+    }
+    Ok(Some((sum / 4.0 + 0.5).floor()))
+}
+
+/// Beat times (s, at the systolic peak) and integer pulse pressures of a 125 Hz wave.
+fn philips_beats(x: &[f64], fs: f64) -> Res<(Vec<f64>, Vec<f64>)> {
+    let n = x.len();
+    let (b, a) = butter_low(3, 12.0 / (fs / 2.0))?;
+    let xs = filtfilt(&b, &a, x)?;
+    let d: Vec<f64> = (0..n).map(|i| if i == 0 { 0.0 } else { xs[i] - xs[i - 1] }).collect();
+    // slope threshold: 40 % of the 98.5th percentile per 10 s (median of 5 neighbours), at least 0.08
+    let blk = (10.0 * fs) as usize;
+    let nb = (n / blk).max(1);
+    let p: Vec<f64> = (0..nb).map(|i| percentile(&d[i * blk..((i + 1) * blk).min(n)], 98.5)).collect();
+    let p = median_filter_nearest(&p, 5);
+    let centres: Vec<f64> = (0..nb).map(|i| (i as f64 + 0.5) * blk as f64).collect();
+    let thr: Vec<f64> = (0..n).map(|i| (interp1(&centres, &p, i as f64) * 0.4).max(0.08)).collect();
+    let up = find_peaks_height_distance(&d, &thr, (0.24 * fs) as usize);
+    let xf = gaussian_filter1d(x, 1.5);
+    let (w_pk, w_ft) = ((0.36 * fs) as usize, (0.25 * fs) as usize);
+    let (mut t, mut pp) = (Vec::with_capacity(up.len()), Vec::with_capacity(up.len()));
+    for (k, &u) in up.iter().enumerate() {
+        let e = up.get(k + 1).copied().unwrap_or(n);
+        let hi = n.min(u + w_pk).min(e).max(u + 1);
+        let ipk = u + (u..hi).fold(0, |best, i| if x[i] > x[u + best] { i - u } else { best });
+        let sys = xf[u..n.min(u + w_pk + 6).min(e + 4)].iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+        let dia = xf[u.saturating_sub(w_ft)..(u + 7).min(n)].iter().fold(f64::INFINITY, |m, v| m.min(*v));
+        t.push(ipk as f64 / fs);
+        pp.push(sys.round_ties_even() - (dia + 0.25).round_ties_even());
+    }
+    Ok((t, pp))
+}
+
+/// `np.interp(x, xp, fp)` at one point: linear, the end values outside.
+fn interp1(xp: &[f64], fp: &[f64], x: f64) -> f64 {
+    if x <= xp[0] {
+        return fp[0];
+    }
+    if x >= xp[xp.len() - 1] {
+        return fp[fp.len() - 1];
+    }
+    let i = xp.partition_point(|v| *v <= x);
+    let (x0, x1, y0, y1) = (xp[i - 1], xp[i], fp[i - 1], fp[i]);
+    y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No panic on missing, flat, absurd, noisy or broken waves at several sample rates
+    /// (vrnserver aborts on a panic); a clean wave gives a value.
+    #[test]
+    fn philips_type_takes_anything() {
+        let art = |t: f64| {
+            let ph = (t * 1.2) % 1.0;
+            let beat = (-((ph - 0.25) / 0.12).powi(2)).exp() + 0.35 * (-((ph - 0.6) / 0.15).powi(2)).exp();
+            80.0 + 40.0 * (1.0 + 0.08 * (2.0 * std::f64::consts::PI * 0.25 * t).sin()) * beat
+        };
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1u64 << 31) as f64
+        };
+        for sr in [125.0f64, 100.0, 500.0, 62.5, 1.0, 0.0, -5.0] {
+            for len_s in [0.0, 0.01, 5.0, 31.9, 40.0] {
+                let n = (sr.max(0.0) * len_s) as usize;
+                for kind in 0..8 {
+                    let v: Vec<f64> = (0..n)
+                        .map(|i| {
+                            let t = i as f64 / sr;
+                            match kind {
+                                0 => f64::NAN,
+                                1 => 0.0,
+                                2 => 313.0,
+                                3 => rnd() * 2e6 - 1e6,
+                                4 => if rnd() < 0.5 { f64::NAN } else { art(t) },
+                                5 => if i % 2 == 0 { f64::INFINITY } else { f64::NEG_INFINITY },
+                                6 => -art(t),
+                                _ => art(t),
+                            }
+                        })
+                        .collect();
+                    let r = run_philips(&v, sr);
+                    if kind == 7 && len_s == 40.0 && sr >= 62.5 {
+                        let p = r.unwrap().unwrap();
+                        assert!(p > 10.0 && p < 22.0, "sr {sr}: {p}");
+                    }
+                }
+            }
+        }
+    }
+}

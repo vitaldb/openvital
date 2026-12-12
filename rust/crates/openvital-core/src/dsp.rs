@@ -1010,6 +1010,17 @@ pub fn butter_low(order: usize, wn: f64) -> Res<(Vec<f64>, Vec<f64>)> {
 /// `scipy.signal.find_peaks(x, distance=distance)`: strict local maxima (the middle of a
 /// plateau), then the lower of two peaks closer than `distance` is dropped, highest first.
 pub fn find_peaks_distance(x: &[f64], distance: usize) -> Vec<usize> {
+    select_by_distance(x, local_maxima(x), distance)
+}
+
+/// `scipy.signal.find_peaks(x, height=height, distance=distance)` with one height per sample.
+pub fn find_peaks_height_distance(x: &[f64], height: &[f64], distance: usize) -> Vec<usize> {
+    let peaks = local_maxima(x).into_iter().filter(|&p| x[p] >= height[p]).collect();
+    select_by_distance(x, peaks, distance)
+}
+
+/// Strict local maxima of `x`, a plateau by its middle (scipy's `_local_maxima_1d`).
+fn local_maxima(x: &[f64]) -> Vec<usize> {
     let n = x.len();
     let mut peaks = vec![];
     if n >= 3 {
@@ -1029,6 +1040,11 @@ pub fn find_peaks_distance(x: &[f64], distance: usize) -> Vec<usize> {
             i += 1;
         }
     }
+    peaks
+}
+
+/// Of two peaks closer than `distance`, the lower is dropped, highest first.
+fn select_by_distance(x: &[f64], peaks: Vec<usize>, distance: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..peaks.len()).collect();
     order.sort_by(|&a, &b| x[peaks[a]].partial_cmp(&x[peaks[b]]).unwrap_or(std::cmp::Ordering::Equal));
     let mut keep = vec![true; peaks.len()];
@@ -1243,4 +1259,25 @@ pub fn fft(x: &[f64]) -> Vec<Complex64> {
         FftPlanner::new().plan_fft_forward(x.len()).process(&mut buf);
     }
     buf
+}
+
+/// `scipy.ndimage.gaussian_filter1d(x, sigma, mode='nearest')` (truncate 4).
+pub fn gaussian_filter1d(x: &[f64], sigma: f64) -> Vec<f64> {
+    let r = (4.0 * sigma + 0.5) as i64;
+    let mut w: Vec<f64> = (-r..=r).map(|i| (-0.5 * (i * i) as f64 / (sigma * sigma)).exp()).collect();
+    let sum: f64 = w.iter().sum();
+    w.iter_mut().for_each(|v| *v /= sum);
+    let n = x.len() as i64;
+    (0..n)
+        .map(|i| (-r..=r).zip(&w).map(|(k, wk)| wk * x[(i + k).clamp(0, n - 1) as usize]).sum())
+        .collect()
+}
+
+/// `scipy.ndimage.median_filter(x, size, mode='nearest')`, odd `size`.
+pub fn median_filter_nearest(x: &[f64], size: usize) -> Vec<f64> {
+    let r = (size / 2) as i64;
+    let n = x.len() as i64;
+    (0..n)
+        .map(|i| median(&(-r..=r).map(|k| x[(i + k).clamp(0, n - 1) as usize]).collect::<Vec<f64>>()))
+        .collect()
 }

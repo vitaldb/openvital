@@ -63,9 +63,9 @@ The built-in filters below run in the Rust core (`openvital._core`); their modul
 | Module | Description |
 |--------|-------------|
 | `abp_hpi` | Hypotension Prediction Index from arterial blood pressure |
-| `abp_ppv` | Pulse Pressure Variation from arterial blood pressure |
+| `abp_ppv` | Pulse Pressure Variation from arterial blood pressure, every 8 s. Option `method`: `Aboy` (default; with SPV and respiratory rate) or `Philips type` (4 × 8 s blocks as the IntelliVue numeric was found to be computed; a reconstruction, PPV only) |
 | `ecg_annotator` | ECG waveform annotation using wavelets |
-| `ecg_beat_noise_detector` | Beat/noise classification using deep learning |
+| `ecg_beat_noise_detector` | Beat type (N, V, P paced, F fusion, U unknown or low quality) and noise intervals from openecg's streaming detector (SQI, artifact check) and its codec_v7 network; supraventricular beats are not told apart. Every 8 s; beats 1.5–4 s after they happened, noise intervals 7 s |
 | `ecg_classifier` | ECG rhythm and beat classification |
 | `ecg_hrv` | Heart Rate Variability analysis |
 | `ecg_mtwa` | Microvolt T-Wave Alternans detection |

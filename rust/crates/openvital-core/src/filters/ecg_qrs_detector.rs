@@ -9,6 +9,10 @@
 //! the overlap: its samples are those the call before ended with. If not (the first call, a
 //! break, another sample rate) the detector starts again on the whole window.
 //!
+//! The detector runs with openecg's codec check (`codec_sqi` 0.95): in a step where a new beat
+//! has SQI below 0.95 the codec_v7 network looks at the last 5 s, and a beat it does not see as
+//! a QRS is marked an artefact (NSTDB 12 dB PPV 0.945 -> 0.980; 0.67 ms CPU per second of ECG).
+//!
 //! Each beat carries openecg's quality marks: SQI (0 to 1; below `SQI_THRESHOLD` = 0.67
 //! the beat is likely noise) and ARTIFACT (1 when its shape matches no other beat of the
 //! last 10 s nor of the 256 remembered ones, or the baseline jumps across it). Beats are
@@ -17,7 +21,7 @@
 
 use crate::dsp::Res;
 use crate::out::*;
-use openecg_core::{afib_from_beats, QrsStream, StreamParams};
+use openecg_core::{afib_from_beats, QrsStream, StreamParams, CODEC_SQI};
 
 /// Output tracks: RPEAK, QRSW, AFIB, SQI, ARTIFACT.
 use std::collections::VecDeque;
@@ -45,7 +49,8 @@ pub fn run(vals: &[f64], srate: f64, overlap: f64, st: &mut State) -> Res<Out> {
         *st = State::default(); // no wave: what comes next is a new start
         return Ok(Out::Tracks(vec![rpeak, qrsw, afib, sqi, art]));
     }
-    let p = StreamParams::default();
+    // the codec_v7 network checks the beats of a step where one has SQI below 0.95
+    let p = StreamParams { codec_sqi: CODEC_SQI, ..Default::default() };
     let ov = ((overlap * srate).round().max(0.0) as usize).min(n);
     let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan()));
     let first = st.qs.is_none();

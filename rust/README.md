@@ -11,7 +11,7 @@ A filter server for many beds, speaking the wire protocol of `python -m openvita
   (PyO3, one abi3 build for every Python >= 3.8). The filters of the Python package call it,
   so there is one implementation of each filter (see "The Python package" below).
 - `crates/openvital-server` - HTTP server; its program is `openvital` (`openvital.exe`). Filters with state (`abp_ppv`, `pleth_pvi`,
-  `pleth_dpop`, `pleth_spi`, `pkpd_3comp`) get a session keyed by (filter, `invokeid`); sessions idle
+  `pleth_dpop`, `pleth_spi`, `pkpd_3comp`, `ecg_qrs_detector`, `ecg_beat_noise_detector`) get a session keyed by (filter, `invokeid`); sessions idle
   for an hour are dropped. So `invokeid` must be unique per bed and filter instance.
   The other filters need no session.
 
@@ -129,7 +129,7 @@ Results (2026-12-12, after the fixes; VitalDB Open: 12 cases at 500 Hz ECG / ple
 | `abp_hpi` | 1,800 | 100 % | `parity_abp_hpi.py`: 20-s windows of adjacent pieces; 592 with a value, all identical |
 | `sv_dlapco` | 180 | 100 % | within 1e-3 (float32); largest relative difference 4e-7; with and without demographics |
 | `ecg_classifier` | 480 | 100 % | 16,584 labels; Python side in an environment with keras |
-| `ecg_beat_noise_detector` | 480 | 100 % | 8,714 labels, after the tie fix below |
+| `ecg_beat_noise_detector` | - | - | not compared since 2026-12-13: replaced by openecg (see the module); the Python reference is the old filter |
 
 The model filters are compared with `TOL=1e-3` (they compute in float32; labels and the
 integer HPI must be equal).
