@@ -147,8 +147,7 @@ for root, dirs, files in os.walk(filter_folder):
 # next (smoothing of PPV, drug amounts of the PK model, ...) is kept per
 # (filter, invokeid) and handed to the filter as cfg['state']. The store is
 # bounded (least recently used callers are dropped), unlike the old
-# `cfgs[invokeid]` dict. On Lambda each container has its own store, so
-# there the state is only as durable as the container.
+# `cfgs[invokeid]` dict.
 states = StateStore(4096)
 
 
