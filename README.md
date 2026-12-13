@@ -62,14 +62,18 @@ The built-in filters below run in the Rust core (`openvital._core`); their modul
 
 | Module | Description |
 |--------|-------------|
+| `abp_auc65` | Hypotension burden: MAP each minute from the clean beats of the arterial wave (flushes, blood samples, disconnected or damped lines left out), else the last non-invasive MAP (15 min at most); area under 65 mmHg (option `threshold`), minutes below and time-weighted average from the start of the bed |
 | `abp_hpi` | Hypotension Prediction Index from arterial blood pressure |
-| `abp_ppv` | Pulse Pressure Variation from arterial blood pressure, every 8 s. Option `method`: `Aboy` (default; with SPV and respiratory rate) or `Philips type` (4 × 8 s blocks as the IntelliVue numeric was found to be computed; a reconstruction, PPV only) |
+| `abp_ppv` | Pulse Pressure Variation from arterial blood pressure, every 8 s. Option `method`: `Philips type` (default since 2026-12-13; 4 × 8 s blocks as the IntelliVue numeric was found to be computed; a reconstruction, PPV only) or `Aboy` (with SPV and respiratory rate) |
+| `ecg_af_burden` | Atrial fibrillation every 30 s from openecg's codec_v7 rhythm head on clean 10-s parts; AF burden (% of decided time), ventricular rate in AF, AF onset / offset events |
 | `ecg_annotator` | ECG waveform annotation using wavelets |
 | `ecg_beat_noise_detector` | Beat type (N, V, P paced, F fusion, U unknown or low quality) and noise intervals from openecg's streaming detector (SQI, artifact check) and its codec_v7 network; supraventricular beats are not told apart. Every 8 s; beats 1.5–4 s after they happened, noise intervals 7 s |
 | `ecg_classifier` | ECG rhythm and beat classification |
 | `ecg_hrv` | Heart Rate Variability analysis |
 | `ecg_mtwa` | Microvolt T-Wave Alternans detection |
 | `ecg_qrs_detector` | R peaks, QRS width and rule-based AFib from openecg's streaming detector, with a signal quality index (SQI) and an artifact flag per beat; called every second, a beat is given once, 1–5 s after it happened |
+| `ecg_qtc` | QT, QTcB (Bazett) and QTcF (Fridericia) every 30 s: QRS onset to T end of clean, regular, narrow beats as openecg's codec_v7 labels the waves; none for irregular rhythm |
+| `edi` | Easy DAO2 index (Eun, Lee, Lee, Korean J Anesthesiol 2026): pulse pressure x HR x hemoglobin x SpO2 / body surface area over 5 min, every minute, and minutes below the low threshold; needs hemoglobin (option `hb` or an Hb track) and `height` / `weight` |
 | `eeg_fft` | EEG frequency analysis (band powers, SEF, MF) |
 | `nirs_cox` | Cerebral oximetry autoregulation index (COx) |
 | `pkpd_3comp` | Pharmacokinetic 3-compartment model |

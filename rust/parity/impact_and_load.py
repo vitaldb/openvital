@@ -70,7 +70,7 @@ print(f'  respiratory rate: released median {np.median(ro):.1f} (5-95 %: {np.per
 # load: BEDS beds, each sends ROUNDS windows; all beds in flight together
 BEDS, ROUNDS = 300, 4
 x = P.load(cases[0]); x = x[~np.isnan(x)][:3000 + 1000 * ROUNDS]
-bodies = [gzip.compress(json.dumps({'invokeid': 'load', 'interval': 30, 'overlap': 20, 'options': [],
+bodies = [gzip.compress(json.dumps({'invokeid': 'load', 'interval': 30, 'overlap': 20, 'options': {'method': 'Aboy'},
                                     'inputs': {'ART': {'srate': 100, 'vals': x[r * 1000:r * 1000 + 3000].tolist()}}}).encode())
           for r in range(ROUNDS)]
 

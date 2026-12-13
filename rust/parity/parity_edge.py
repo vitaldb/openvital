@@ -71,8 +71,9 @@ for f, make, key, sec in (('abp_ppv', beat_wave, 'ART', 30), ('pleth_pvi', beat_
                           ('abp_hpi', beat_wave, 'ART', 30), ('sv_dlapco', beat_wave, 'ART', 30), ('ecg_annotator', ecg_wave, 'ECG', 33),
                           ('ecg_beat_noise_detector', ecg_wave, 'ECG', 20), ('ecg_classifier', ecg_wave, 'ECG', 20),
                           ('ecg_mtwa', ecg_wave, 'ECG', 302)):
-    SUITE[f] = [(n, {key: w}, None, None, []) for n, w in wave_cases(make, sec, 128 if f == 'eeg_fft' else 100).items()]
-    SUITE[f].append(('no inputs', {}, None, None, []))
+    opt = {'method': 'Aboy'} if f == 'abp_ppv' else []  # the Python reference has only Aboy
+    SUITE[f] = [(n, {key: w}, None, None, opt) for n, w in wave_cases(make, sec, 128 if f == 'eeg_fft' else 100).items()]
+    SUITE[f].append(('no inputs', {}, None, None, opt))
 a = wv(beat_wave(100, 30), 100)
 SUITE['sv_dlapco'] += [(n, {'ART': a}, None, None, o) for n, o in (
     ('options', {'age': 45, 'sex': 'F', 'weight': 60, 'height': 160}), ('sex 1', {'age': 45, 'sex': 1, 'weight': 60, 'height': 160}),

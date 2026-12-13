@@ -26,6 +26,9 @@ for m in PORTED:
                 'interval': cfg.get('interval', 60), 'overlap': cfg.get('overlap', 0), 'inputs': cfg.get('inputs', []),
                 'options': cfg.get('options', []), 'outputs': cfg.get('outputs', []),
                 'license': cfg.get('license', ''), 'reference': cfg.get('reference', '')})
-with open(os.path.join(here, '..', 'crates', 'openvital-core', 'filters.json'), 'w') as f:
+# filters written in Rust only (no Python reference) keep their entries
+path = os.path.join(here, '..', 'crates', 'openvital-core', 'filters.json')
+out += [c for c in json.load(open(path)) if c['modname'] not in PORTED]
+with open(path, 'w') as f:
     json.dump(out, f)
 print(len(out), 'filters')

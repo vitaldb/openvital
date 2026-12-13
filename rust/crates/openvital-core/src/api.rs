@@ -21,6 +21,9 @@ pub enum Session {
     Pkpd(pkpd_3comp::State),
     EcgQrs(ecg_qrs_detector::State),
     EcgBeatNoise(ecg_beat_noise_detector::State),
+    AbpAuc65(abp_auc65::State),
+    Edi(edi::State),
+    EcgAfBurden(ecg_af_burden::State),
 }
 
 /// A fresh session for the filter, or None when the filter is not ported.
@@ -33,8 +36,11 @@ pub fn new_session(modname: &str) -> Option<Session> {
         "pkpd_3comp" => Session::Pkpd(Default::default()),
         "ecg_qrs_detector" => Session::EcgQrs(Default::default()),
         "ecg_beat_noise_detector" => Session::EcgBeatNoise(Default::default()),
+        "abp_auc65" => Session::AbpAuc65(Default::default()),
+        "edi" => Session::Edi(Default::default()),
+        "ecg_af_burden" => Session::EcgAfBurden(Default::default()),
         "pleth_ptt" | "ecg_hrv" | "eeg_fft" | "resp_compliance" | "nirs_cox" | "abp_hpi"
-        | "sv_dlapco" | "ecg_classifier" | "ecg_annotator" | "ecg_mtwa" => Session::Stateless,
+        | "sv_dlapco" | "ecg_classifier" | "ecg_annotator" | "ecg_mtwa" | "ecg_qtc" => Session::Stateless,
         _ => return None,
     })
 }
@@ -81,6 +87,31 @@ fn nums(trk: &Value) -> Res<Vec<(f64, f64)>> {
             _ => Err("numeric sample without a number in dt / val".to_string()),
         })
         .collect()
+}
+
+/// An optional track by name: its samples, or none when it is missing or empty.
+fn opt_nums(inputs: &Value, name: &str) -> Res<Vec<(f64, f64)>> {
+    match inputs.get(name) {
+        Some(t) if t.is_array() => nums(t),
+        _ => Ok(vec![]),
+    }
+}
+
+/// An optional wave by name: None when it is missing or has no samples.
+fn opt_wave(inputs: &Value, name: &str) -> Res<Option<(Vec<f64>, f64)>> {
+    match inputs.get(name) {
+        Some(t) => Ok(wave(t)?.filter(|(v, sr)| *sr > 0.0 && v.iter().any(|x| x.is_finite()))),
+        None => Ok(None),
+    }
+}
+
+/// An option given as a number or as text; None when it is missing, empty or not a number.
+fn opt_f64(posts: &Value, name: &str) -> Option<f64> {
+    match posts.get("options")?.get(name)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 /// Python's int() of an option value.
@@ -134,15 +165,16 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
     let out = match (modname, session) {
         ("abp_ppv", Session::AbpPpv(st)) => {
             let (vals, srate) = first_wave!();
-            // option "method": "Philips type" (or anything starting with p), else the default
-            let philips = posts.get("options").and_then(|o| o.get("method")).and_then(Value::as_str).is_some_and(|m| m.trim().to_lowercase().starts_with('p'));
-            if philips {
+            // option "method": "Aboy" (or anything starting with a); otherwise, or with no
+            // method, "Philips type" (the default since 2026-12-13)
+            let aboy = posts.get("options").and_then(|o| o.get("method")).and_then(Value::as_str).is_some_and(|m| m.trim().to_lowercase().starts_with('a'));
+            if !aboy {
                 match abp_ppv::run_philips(&vals, srate)? {
                     None => Out::Null,
                     Some(v) => Out::Tracks(vec![Out::one(&interval, v), vec![], vec![]]),
                 }
             } else {
-                // the default method reads the last 30 s of the window
+                // Aboy reads the last 30 s of the window
                 let keep = ((abp_ppv::DEFAULT_SECONDS * srate).round() as usize).min(vals.len());
                 match abp_ppv::run(&vals[vals.len() - keep..], srate, st)? {
                     None => Out::Null,
@@ -248,6 +280,26 @@ pub fn invoke(modname: &str, session: &mut Session, posts: &Value) -> Res<String
         ("ecg_mtwa", _) => {
             let (vals, srate) = first_wave!();
             ecg_mtwa::run(&vals, srate, num(overlap_v, "overlap")?)?
+        }
+        ("abp_auc65", Session::AbpAuc65(st)) => {
+            let art = opt_wave(inputs, "ART")?;
+            let threshold = opt_f64(posts, "threshold").unwrap_or(65.0);
+            abp_auc65::run(art.as_ref().map(|(v, s)| (v.as_slice(), *s)), &opt_nums(inputs, "NIBP_MBP")?, num(interval_v, "interval")?, num(overlap_v, "overlap")?, threshold, st)?
+        }
+        ("edi", Session::Edi(st)) => {
+            let art = opt_wave(inputs, "ART")?;
+            let (sbp, dbp, hr, spo2, hb) = (opt_nums(inputs, "NIBP_SBP")?, opt_nums(inputs, "NIBP_DBP")?, opt_nums(inputs, "HR")?, opt_nums(inputs, "SPO2")?, opt_nums(inputs, "HB")?);
+            let inp = edi::Inputs { art: art.as_ref().map(|(v, s)| (v.as_slice(), *s)), nibp_sbp: &sbp, nibp_dbp: &dbp, hr: &hr, spo2: &spo2, hb: &hb };
+            let opt = edi::Options { hb: opt_f64(posts, "hb"), height: opt_f64(posts, "height"), weight: opt_f64(posts, "weight"), threshold: opt_f64(posts, "threshold").unwrap_or(edi::THRESHOLD) };
+            edi::run(&inp, &opt, num(interval_v, "interval")?, num(overlap_v, "overlap")?, st)?
+        }
+        ("ecg_af_burden", Session::EcgAfBurden(st)) => match wave(nth(inputs, 0)?)? {
+            Some((vals, srate)) => ecg_af_burden::run(&vals, srate, num(interval_v, "interval")?, num(overlap_v, "overlap")?, st)?,
+            None => Out::Tracks(vec![vec![], vec![], vec![], vec![]]),
+        },
+        ("ecg_qtc", _) => {
+            let (vals, srate) = first_wave!();
+            ecg_qtc::run(&vals, srate, &interval)?
         }
         _ => return Err(format!("filter '{modname}' and its session do not match")),
     };

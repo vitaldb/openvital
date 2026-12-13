@@ -22,7 +22,11 @@ A filter is named by its module name (`abp_ppv`); the module path of older confi
 Every filter of openvital is built in: `abp_ppv`, `pleth_pvi`, `pleth_dpop`,
 `pleth_spi`, `pleth_ptt`, `ecg_hrv`, `ecg_qrs_detector`, `eeg_fft`, `pkpd_3comp`,
 `resp_compliance`, `nirs_cox`, `ecg_mtwa`, `ecg_annotator`, and the model filters `abp_hpi`,
-`sv_dlapco`, `ecg_classifier`, `ecg_beat_noise_detector`.
+`sv_dlapco`, `ecg_classifier`, `ecg_beat_noise_detector`. Four exist only here, with no
+Python reference: `abp_auc65`, `edi`, `ecg_qtc` and `ecg_af_burden` (see the main README;
+`ecg_qtc` and `ecg_af_burden` use openecg's codec_v7 network). An input marked
+`"optional": true` in `filters.json` may be missing (an empty track is given); a window runs
+when at least one input is there.
 Not yet: the `/fhir/...` endpoints.
 
 The model filters need no ML runtime. `nn.rs` has the few 1-D layers their networks use
@@ -127,7 +131,7 @@ Results (2026-12-12, after the fixes; VitalDB Open: 12 cases at 500 Hz ECG / ple
 
 | filter | windows | agree | note |
 |---|---|---|---|
-| `abp_ppv` | 13,587 | 100 % | |
+| `abp_ppv` | 13,587 | 100 % | method `Aboy` (the Python reference has only it; the default is `Philips type` since 2026-12-13) |
 | `pleth_pvi` | 1,184 | 99.6 % | 5 windows, see below; Python 374 ms per window |
 | `pleth_dpop` | 1,280 | 99.3 % | 9 windows, see below; Python 163 ms per window |
 | `pleth_spi` | 1,280 | 100 % | |
@@ -148,8 +152,9 @@ Results (2026-12-12, after the fixes; VitalDB Open: 12 cases at 500 Hz ECG / ple
 The model filters are compared with `TOL=1e-3` (they compute in float32; labels and the
 integer HPI must be equal).
 
-Odd requests (`parity_edge.py`): 216 cases, 214 agree; the two that differ are the
-constant ECG and the constant flow / pressure described below.
+Odd requests (`parity_edge.py`, 2026-12-13): 204 cases, 188 agree. Of the 16 that differ, 10 are
+`sv_dlapco` (int8 weights, see above), 5 `ecg_beat_noise_detector` (now openecg, not the Python
+reference) and one the constant flow / pressure described below.
 
 Throughput (measured 2026-12-11, before the fixes; `load.py`, 300 beds x 2 calls, 64 client threads on the same 64-core machine,
 500 Hz waves of the default interval): 447 requests/s for `ecg_hrv` (241 kB bodies, 300 s of

@@ -88,6 +88,8 @@ def windows(ci, f, source):
             trk = [('PLETH', pieces(d, 'ppg'), 100)]
         elif name in ('abp_ppv', 'abp_hpi', 'sv_dlapco'):
             trk = [('ART', pieces(d, 'abp'), 100)]
+            if name == 'abp_ppv':
+                opt = {'method': 'Aboy'}  # the Python reference has only Aboy
             if name == 'sv_dlapco' and ci % 2:
                 opt = {'age': 30 + 5 * ci, 'sex': 'FM'[ci % 4 // 2], 'weight': 50 + 2 * ci, 'height': 150 + ci}
         else:

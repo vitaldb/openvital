@@ -191,15 +191,26 @@ def test_ptt_outputs_and_order():
     assert 150 < np.median([x['val'] for x in ptt_min]) < 280
 
 
+ABOY = {'method': 'Aboy'}
+
+
+def test_ppv_default_is_philips_type():
+    if REF:
+        import pytest
+        pytest.skip('the Python reference has only the Aboy method')
+    r = run('abp_ppv', {'ART': synth_pulse(dur=40, mod=0.08)})
+    assert 10 < val(r[0]) < 22 and val(r[0]) == round(val(r[0])) and r[1] == [] and r[2] == []
+
+
 def test_ppv_and_state_per_bed():
-    r = run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.08)})
+    r = run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.08)}, ABOY)
     ppv, spv, rr = (val(x) for x in r)
     assert 10 < ppv < 22 and abs(rr - 15) < 2 and 0 < spv < 15  # amplitude +-8 % -> PPV 16 %
     # one bed's smoothing must not pull another bed's value: A has PPV 16 %, B 30 %
     a, b = {}, {}
-    va = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.08)}, state=a)[0])
-    vb = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.15)}, state=b)[0])
-    vb_alone = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.15)})[0])
+    va = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.08)}, ABOY, state=a)[0])
+    vb = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.15)}, ABOY, state=b)[0])
+    vb_alone = val(run('abp_ppv', {'ART': synth_pulse(dur=30, mod=0.15)}, ABOY)[0])
     assert vb == vb_alone and vb > va + 8
     if REF:
         assert a['last_ppv'] != b['last_ppv']

@@ -1,11 +1,16 @@
+pub mod abp_auc65;
 pub mod abp_hpi;
+pub mod art_beats;
 pub mod abp_ppv;
+pub mod ecg_af_burden;
 pub mod ecg_annotator;
 pub mod ecg_beat_noise_detector;
 pub mod ecg_classifier;
 pub mod ecg_hrv;
 pub mod ecg_mtwa;
 pub mod ecg_qrs_detector;
+pub mod ecg_qtc;
+pub mod edi;
 pub mod eeg_fft;
 pub mod nirs_cox;
 pub mod pkpd_3comp;

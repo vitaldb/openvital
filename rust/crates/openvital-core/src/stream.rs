@@ -39,6 +39,8 @@ struct Io {
     unit: String,
     min: f32,
     max: f32,
+    /// an input the filter can do without ("optional": true in filters.json)
+    optional: bool,
 }
 
 struct Filt {
@@ -102,6 +104,12 @@ fn fit(t: &Trk, want: &str) -> Option<u8> {
         "ECG" => has("ECG"),
         "ART" | "ABP" => has("ART") || has("ABP"),
         "ART_MBP" | "ABP_MBP" => (has("ART") || has("ABP")) && has("MBP"),
+        "NIBP_MBP" => has("NIBP") && (has("MBP") || has("MEAN")),
+        "NIBP_SBP" => has("NIBP") && (has("SBP") || has("SYS")),
+        "NIBP_DBP" => has("NIBP") && (has("DBP") || has("DIA")),
+        "SPO2" => has("SPO2") || has("PLETH_SAT") || has("SAT_O2"),
+        "HR" => t.name == "PR" || t.name.ends_with("_HR") && !has("PLETH") || t.name.ends_with("/HR"),
+        "HB" => t.name == "HGB" || t.name.ends_with("/HB") || t.name.ends_with("_HB") || has("HGB") || has("SPHB"),
         _ => false,
     };
     if like {
@@ -112,6 +120,11 @@ fn fit(t: &Trk, want: &str) -> Option<u8> {
         "EEG" => &[vital::MON_EEG_WAV],
         "ART" | "ABP" => &[vital::MON_IABP_WAV],
         "ART_MBP" | "ABP_MBP" => &[vital::MON_IABP_MBP],
+        "NIBP_MBP" => &[vital::MON_NIBP_MBP],
+        "NIBP_SBP" => &[vital::MON_NIBP_SBP],
+        "NIBP_DBP" => &[vital::MON_NIBP_DBP],
+        "SPO2" => &[vital::MON_PLETH_SPO2],
+        "HR" => &[vital::MON_ECG_HR, vital::MON_PLETH_HR],
         w if w.contains("SCO2") => &[vital::MON_STO2_R, vital::MON_STO2_L],
         _ => &[],
     };
@@ -137,6 +150,7 @@ impl BedStream {
                     unit: p["unit"].as_str().unwrap_or("").to_string(),
                     min: p["min"].as_f64().unwrap_or(0.0) as f32,
                     max: p["max"].as_f64().unwrap_or(0.0) as f32,
+                    optional: p["optional"].as_bool().unwrap_or(false),
                 })
             })
             .take(16)
@@ -411,19 +425,30 @@ impl BedStream {
         out.extend_from_slice(&recs);
     }
 
-    /// The tracks filter `k` names between `t0` and `t1` as the filter's request. None = a track is missing.
+    /// The tracks filter `k` names between `t0` and `t1` as the filter's request. None = a track
+    /// that is not optional is missing, or every track is.
     fn inputs(&self, k: usize, t0: f64, t1: f64) -> Option<Value> {
         let mut map = Map::new();
+        let mut any_found = false;
         for inp in &self.filts[k].inputs {
             let want = inp.name.to_uppercase();
             // the name itself, then a name like it, then the kind of the track; the earliest track of the best fit
-            let found = self
+            let best = self
                 .tracks
                 .iter()
                 .filter(|t| t.trk.rec_type == inp.typ)
                 .filter_map(|t| fit(&Trk { name: t.trk.name.to_uppercase(), ..t.trk.clone() }, &want).map(|r| (r, t)))
-                .min_by_key(|(r, _)| *r)?
-                .1;
+                .min_by_key(|(r, _)| *r);
+            let Some((_, found)) = best else {
+                if !inp.optional {
+                    return None;
+                }
+                // an optional input that is not there: an empty track of its kind
+                let empty = if inp.typ == vital::TYPE_WAV { json!({ "srate": 1, "vals": [] }) } else { json!([]) };
+                map.insert(inp.name.clone(), empty);
+                continue;
+            };
+            any_found = true;
             let val = match &found.data {
                 Data::Wav(q) => {
                     let sr = found.trk.srate as f64;
@@ -466,7 +491,7 @@ impl BedStream {
             };
             map.insert(inp.name.clone(), val);
         }
-        Some(Value::Object(map))
+        any_found.then_some(Value::Object(map))
     }
 }
 
@@ -529,9 +554,10 @@ mod tests {
         }
         // interval 40, overlap 32, lag 1: windows end at 40, 48, 56 s and are computed one second later
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [40, 48, 56]);
+        // the default method (Philips type) gives PPV only
         for (_, (trks, recs)) in &got {
-            assert_eq!(trks.iter().map(|t| (t.tid, t.name.as_str(), t.mon_type)).collect::<Vec<_>>(), [(60001, "PPV", 52), (60002, "SPV", 53), (60003, "ART_RR", 0)]);
-            assert_eq!(recs.len(), 3);
+            assert_eq!(trks.iter().map(|t| (t.tid, t.name.as_str(), t.mon_type)).collect::<Vec<_>>(), [(60001, "PPV", 52)]);
+            assert_eq!(recs.len(), 1);
         }
         // the first window is what the filter gives for the same samples asked directly
         let vals: Vec<Option<f32>> = (0..4000).map(|i| Some((((art(i as f64 / 100.0) * 100.0).round() as i16) as f64 * 0.01) as f32)).collect();
@@ -542,15 +568,19 @@ mod tests {
         assert_eq!(recs[0], (t0 + 40.0, 60001, direct[0][0]["val"].as_f64().unwrap() as f32));
         assert!(recs[0].2 > 10.0 && recs[0].2 < 22.0, "PPV {}", recs[0].2); // amplitude +-8 % is about 16 %
         assert_eq!(bed.messages(), [("abp_ppv", "Done")]);
-        // method "Philips type": PPV only, an integer, near the same 16 %
+        // the default is "Philips type": PPV only, an integer, near the same 16 %
+        let v = direct[0][0]["val"].as_f64().unwrap();
+        assert!(v == v.round(), "Philips type PPV {v}");
+        assert_eq!(direct[0][0]["dt"].as_f64(), Some(40.0));
+        assert!(direct[1].as_array().unwrap().is_empty() && direct[2].as_array().unwrap().is_empty());
+        // method "Aboy": PPV, SPV and the respiratory rate (15 /min)
         let mut post = post;
-        post["options"] = json!({ "method": "Philips type" });
+        post["options"] = json!({ "method": "Aboy" });
         let mut sess = api::new_session("abp_ppv").unwrap();
         let p: Value = serde_json::from_str(&api::invoke("abp_ppv", &mut sess, &post).unwrap()).unwrap();
         let v = p[0][0]["val"].as_f64().unwrap();
-        assert!(v == v.round() && v > 10.0 && v < 22.0, "Philips type PPV {v}");
-        assert_eq!(p[0][0]["dt"].as_f64(), Some(40.0));
-        assert!(p[1].as_array().unwrap().is_empty() && p[2].as_array().unwrap().is_empty());
+        assert!(v > 10.0 && v < 22.0, "Aboy PPV {v}");
+        assert!((p[2][0]["val"].as_f64().unwrap() - 15.0).abs() < 2.0 && p[1][0]["val"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
@@ -572,7 +602,7 @@ mod tests {
         let (trks, recs) = decode(&outs);
         // sv_dlapco (20 s, overlap 10): windows ending at 20, 30 and 40; abp_ppv (40 s): one at 40
         let names: Vec<&str> = trks.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["SV", "CO", "SV", "CO", "PPV", "SPV", "ART_RR", "SV", "CO"]);
+        assert_eq!(names, ["SV", "CO", "SV", "CO", "PPV", "SV", "CO"]);
         assert!(trks.iter().all(|t| t.did == 9));
         assert_eq!(trks[0].tid, 60001 + 16);
         let co: Vec<f32> = recs.iter().filter(|r| r.1 == 60001 + 17).map(|r| r.2).collect();
@@ -597,6 +627,39 @@ mod tests {
         assert_eq!(bed.messages(), [("abp_ppv", "No input tracks")]);
         assert!(bed.push(&[1, 2, 3]).is_err()); // a broken frame is refused whole
     }
+    #[test]
+    fn optional_inputs() {
+        // abp_auc65 reads ART or NIBP_MBP: with only a non-invasive MAP (Philips "NIBP_MEAN",
+        // found by its name) of 60 at 30 s it gives MAP 60 and AUC 5 for the first minute
+        let t0 = 1_800_000_000.0;
+        let mut bed = BedStream::new(&["abp_auc65"], Config::default()).unwrap();
+        let mut f = Vec::new();
+        Trk { tid: 4, rec_type: vital::TYPE_NUM, fmt: 1, name: "NIBP_MEAN".into(), ..Default::default() }.encode_into(&mut f);
+        let mut out = Vec::new();
+        for sec in 0..90 {
+            if sec == 30 {
+                vital::put_rec(&mut f, t0 + sec as f64, 4, &60f32.to_le_bytes());
+            }
+            // a clock track nobody reads keeps time going
+            Trk { tid: 5, rec_type: vital::TYPE_NUM, fmt: 1, name: "BT".into(), ..Default::default() }.encode_into(&mut f);
+            vital::put_rec(&mut f, t0 + sec as f64, 5, &36f32.to_le_bytes());
+            out.extend(bed.push(&f).unwrap());
+            f.clear();
+        }
+        let (trks, recs) = decode(&out);
+        let names: Vec<&str> = trks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["MAP", "AUC65", "TWA65", "T65"], "{:?}", bed.messages());
+        assert_eq!(recs.iter().map(|r| r.2).collect::<Vec<_>>(), [60.0, 5.0, 5.0, 1.0]);
+        // neither track: no output, and the filter says why
+        let mut bed = BedStream::new(&["abp_auc65"], Config::default()).unwrap();
+        Trk { tid: 5, rec_type: vital::TYPE_NUM, fmt: 1, name: "BT".into(), ..Default::default() }.encode_into(&mut f);
+        for sec in 0..90 {
+            vital::put_rec(&mut f, t0 + sec as f64, 5, &36f32.to_le_bytes());
+        }
+        assert!(bed.push(&f).unwrap().is_empty());
+        assert_eq!(bed.messages(), [("abp_auc65", "No input tracks")]);
+    }
+
     /// vrnserver aborts on a panic, so no filter may panic whatever the monitors send: every
     /// filter on waves that are missing, flat, zero, absurd, noise or cut into pieces, at
     /// several sample rates. A panic is caught by `window` and shows as "The filter failed.".

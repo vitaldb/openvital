@@ -41,7 +41,7 @@ def load(f):
 
 
 def rust(invokeid, vals):
-    body = gzip.compress(json.dumps({'invokeid': invokeid, 'interval': 30, 'overlap': 20, 'options': [],
+    body = gzip.compress(json.dumps({'invokeid': invokeid, 'interval': 30, 'overlap': 20, 'options': {'method': 'Aboy'},
                                      'inputs': {'ART': {'srate': 100, 'vals': vals}}}).encode())
     req = urllib.request.Request(url + '/abp_ppv', data=body, method='POST')
     try:

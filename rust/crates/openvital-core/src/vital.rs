@@ -34,8 +34,14 @@ pub fn fmt_size(f: u8) -> usize {
 
 /// Monitor types the filters' inputs are found by, and those of filter outputs.
 pub const MON_ECG_WAV: u8 = 1;
+pub const MON_ECG_HR: u8 = 2;
 pub const MON_IABP_WAV: u8 = 4;
 pub const MON_IABP_MBP: u8 = 7;
+pub const MON_PLETH_HR: u8 = 9;
+pub const MON_PLETH_SPO2: u8 = 10;
+pub const MON_NIBP_SBP: u8 = 16;
+pub const MON_NIBP_DBP: u8 = 17;
+pub const MON_NIBP_MBP: u8 = 18;
 pub const MON_STO2_L: u8 = 42;
 pub const MON_STO2_R: u8 = 43;
 pub const MON_EEG_WAV: u8 = 44;
