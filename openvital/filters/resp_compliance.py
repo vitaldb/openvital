@@ -11,8 +11,8 @@ cfg = {
     'interval': 10,
     'inputs': [
         {'name': 'VOL', 'type': 'wav'},
-        {'name': 'flow', 'type': 'wav'},
-        {'name': 'awp', 'type': 'wav'}
+        {'name': 'AWF', 'type': 'wav'},
+        {'name': 'AWP', 'type': 'wav'}
     ],
     'outputs': [
         {'name': 'V', 'type': 'num', 'min': 0, 'max': 600, 'unit': 'mL'},

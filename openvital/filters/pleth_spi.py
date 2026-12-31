@@ -13,7 +13,7 @@ class Histogram:
         if v < self.minval:
             return 0
         if v > self.maxval:
-            return self.bins[-1]
+            return len(self.bins) - 1
         bin = int((v-self.minval) / (self.maxval - self.minval) * len(self.bins))
         if bin >= len(self.bins):
             return len(self.bins) - 1

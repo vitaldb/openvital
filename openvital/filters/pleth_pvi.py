@@ -47,7 +47,7 @@ def run(inp, opt, cfg):
 
     # estimates the upper ue(n) and lower le(n) envelopes
     xa = np.array([data[idx] for idx in minlist])
-    le = np.array([0] * len(data))
+    le = np.array([0.0] * len(data))
     for i in range(len(data)):
         be = np.array([b((i - idx) / (0.2 * srate)) for idx in minlist])
         s = sum(be)
@@ -55,7 +55,7 @@ def run(inp, opt, cfg):
             le[i] = np.dot(xa, be) / s
 
     xb = np.array([data[idx] for idx in maxlist])
-    ue = np.array([0] * len(data))
+    ue = np.array([0.0] * len(data))
     for i in range(len(data)):
         be = np.array([b((i - idx) / (0.2 * srate)) for idx in maxlist])
         s = sum(be)
