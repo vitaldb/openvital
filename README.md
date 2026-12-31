@@ -8,6 +8,8 @@ QRS detection delegates to [`openecg`](https://pypi.org/project/openecg/) (gradi
 
 ## Installation
 
+Use Python 3.11 or later, as required by `openecg`.
+
 ```bash
 pip install openvital
 ```
